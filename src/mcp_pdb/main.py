@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from mcp_pdb.dap import Action, DapSession, RequestError
+from mcp_pdb.dap import Action, DapSession, RequestError, ResponseTimeout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -921,7 +921,7 @@ def connect_dap(port: int, host: str = "127.0.0.1", timeout: float = 5) -> str:
     For Ray use the worker's "Ray debugger is listening on" address or a local
     tunnel to that port. Use dap_command for inspection and end_debug to detach.
     """
-    global dap
+    global dap, current_file
     if dap or (pdb_running and _session_alive()):
         return "A debugger is already active. Use end_debug first."
     if not 1 <= port <= 65535 or not 0 <= timeout <= 300:
@@ -936,6 +936,7 @@ def connect_dap(port: int, host: str = "127.0.0.1", timeout: float = 5) -> str:
             dap.sock.close()
             dap = None
         return _truncate(f"Could not attach to debugpy at {host}:{port}: {exc}")
+    current_file = None
     return dap_command("wait", timeout=timeout)
 
 
@@ -948,6 +949,7 @@ def dap_command(
     locals and evaluate use the top frame unless given frame_id. evaluate takes
     a Python expression and can run code. next, stepIn, stepOut, continue and
     wait return the next stop or running status after timeout seconds (0-300).
+    For slow evaluations set timeout above the 10 second response limit.
     """
     global dap
     if not dap:
@@ -956,6 +958,8 @@ def dap_command(
         return "Use a timeout from 0 to 300 seconds."
     try:
         return _truncate(dap.command(action, expression, frame_id, timeout))
+    except ResponseTimeout as exc:
+        return f"{exc}. Still attached. The request may still complete."
     except RequestError as exc:
         return _truncate(f"Debugger rejected {action}: {exc}")
     except _DAP_ERRORS as exc:
@@ -1341,7 +1345,7 @@ def get_debug_status() -> str:
     """Get the current status of the debugging session and tracked state."""
     global pdb_running
     if dap:
-        return dap_command("wait", timeout=0.01)
+        return dap_command("wait", timeout=0)
     if pdb_running and not _session_alive():
         pdb_running = False
         output = _format_output(_drain_queue())

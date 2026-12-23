@@ -12,6 +12,7 @@ import textwrap
 import threading
 import time
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -459,6 +460,7 @@ def _dap_packet(**message):
 
 
 def test_dap_debugpy_session(session, monkeypatch):
+    monkeypatch.setattr(session, "current_file", "previous.py")
     client, peer = socket.socketpair()
     monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: client)
 
@@ -493,10 +495,16 @@ def test_dap_debugpy_session(session, monkeypatch):
         peer.sendall(reply(9) + stop[:12])
         assert "Running" in session.dap_command("continue", timeout=0.01)
         peer.sendall(stop[12:] + reply(10, stackFrames=[frame]) + reply(11, result="16"))
-        assert "Stopped (exception)" in session.dap_command("wait")
+        assert "Stopped (exception)" in session.dap_command("wait", timeout=0)
         assert session.dap_command("evaluate", expression="x*x", frame_id=42) == "16"
-        peer.sendall(reply(12))
+        with patch.object(session.dap, "_read", side_effect=TimeoutError):
+            assert "Still attached" in session.dap_command(
+                "evaluate", expression="slow()", frame_id=42
+            )
+        peer.sendall(reply(12, result="late") + reply(13, result="-4") + reply(14))
+        assert session.dap_command("evaluate", expression="x", frame_id=42) == "-4"
         assert "Detached" in session.end_debug()
+        assert "No debugging session" in session.restart_debug()
         assert session.dap is None
         with peer.makefile("rb") as stream:
             requests = []
@@ -515,6 +523,8 @@ def test_dap_debugpy_session(session, monkeypatch):
             "variables",
             "continue",
             "stackTrace",
+            "evaluate",
+            "evaluate",
             "evaluate",
             "disconnect",
         ]

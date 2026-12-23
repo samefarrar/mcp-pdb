@@ -17,6 +17,10 @@ class RequestError(Exception):
     """A rejected command leaves the session usable."""
 
 
+class ResponseTimeout(TimeoutError):
+    """The complete request was sent and a late reply can be skipped by sequence ID."""
+
+
 class DapSession:
     def __init__(self, sock: socket.socket):
         self.sock = sock
@@ -38,17 +42,20 @@ class DapSession:
         self.sock.sendall(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
         return self.seq
 
-    def _fill(self, deadline: float) -> None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("DAP response timed out")
-        self.sock.settimeout(remaining)
+    def _fill(self, deadline: float | None) -> None:
+        if deadline is None:
+            self.sock.setblocking(False)
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("DAP response timed out")
+            self.sock.settimeout(remaining)
         chunk = self.sock.recv(65536)
         if not chunk:
             raise ConnectionError("Debugger disconnected")
         self.buffer.extend(chunk)
 
-    def _read(self, deadline: float) -> dict[str, Any]:
+    def _read(self, deadline: float | None) -> dict[str, Any]:
         # Consume only complete frames, so a timed-out wait can resume mid-message.
         while (pos := self.buffer.find(b"\r\n\r\n")) < 0:
             if len(self.buffer) > 8192:
@@ -75,11 +82,14 @@ class DapSession:
             self.stop = None
         return message
 
-    def _request(self, command: str, **arguments: Any) -> dict[str, Any]:
+    def _request(self, command: str, timeout: float = 10, **arguments: Any) -> dict[str, Any]:
         seq = self._send(command, **arguments)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
         while True:
-            message = self._read(deadline)
+            try:
+                message = self._read(deadline)
+            except TimeoutError as exc:
+                raise ResponseTimeout(f"No {command} reply after {timeout:g}s") from exc
             if message.get("request_seq") == seq:
                 if not message.get("success"):
                     raise RequestError(message.get("message") or f"{command} failed")
@@ -124,11 +134,11 @@ class DapSession:
         self, action: Action, expression: str = "", frame_id: int | None = None, timeout: float = 5
     ) -> str:
         if action == "wait":
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + timeout if timeout else None
             while not self.stop:
                 try:
                     self._read(deadline)
-                except TimeoutError:
+                except (TimeoutError, BlockingIOError):
                     return (
                         'Running. Use dap_command("wait") for the next stop or end_debug to detach.'
                     )
@@ -168,7 +178,11 @@ class DapSession:
             if not expression.strip():
                 return "Provide an expression to evaluate."
             return self._request(
-                "evaluate", frameId=frame_id, expression=expression, context="watch"
+                "evaluate",
+                frameId=frame_id,
+                expression=expression,
+                context="watch",
+                timeout=max(timeout, 10),
             )["result"]
         scopes = self._request("scopes", frameId=frame_id)["scopes"]
         for scope in scopes:
