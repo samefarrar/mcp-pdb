@@ -1,11 +1,12 @@
 """MCP server that drives the Python debugger (pdb) for an LLM agent.
 
-Two transports are supported:
+Three transports are supported:
 
 * **local** - ``start_debug`` launches ``python -m pdb`` / ``pytest --pdb`` as a
   subprocess and talks to it over stdin/stdout.
 * **remote** - ``connect_remote_debug`` attaches to a pdb listening on a TCP
   socket (``rpdb``, ``remote_pdb.RemotePdb`` ...).
+* **DAP** - ``connect_dap`` attaches to debugpy, including Ray workers.
 
 IMPORTANT: this server speaks JSON-RPC over *stdout*.  Nothing in this module
 may write to stdout - all diagnostics go through ``log`` (stderr).
@@ -37,6 +38,8 @@ from typing import TYPE_CHECKING, Any
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
+from mcp_pdb.dap import Action, DapSession, RequestError
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import TypeVar
@@ -56,7 +59,8 @@ For a failing pytest case, pass its exact ID to start_debug("tests/test_cart.py:
 caveman_mode=True). Inspect with send_pdb_command("p total") or examine_variable.
 To replay before the failure, set_breakpoint, restart_debug, then send_pdb_command("c").
 For a script, start_debug pauses before the first line. If still running, use get_output
-or interrupt. Call end_debug when finished.
+or interrupt. For a Ray worker waiting for debugpy, use connect_dap with the worker
+port, then dap_command. Call end_debug when finished.
 """
 
 mcp = MCPServer("mcp-pdb", version=__version__, instructions=_INSTRUCTIONS)
@@ -125,6 +129,7 @@ NAV_COMMANDS = frozenset(
     }
 )  # fmt: skip
 
+DAP_ACTIVE = "DAP session active. Use dap_command or end_debug first."
 NO_SESSION_MSG = (
     "No active debugging session. Use start_debug or connect_remote_debug first."
 )
@@ -167,6 +172,9 @@ stream_eof = threading.Event()
 # {abs_file_path: {line: {"bp_number": str | None, "condition": str | None,
 #                         "project_root": str | None}}}
 breakpoints: dict[str, dict[int, dict[str, Any]]] = {}
+
+dap: DapSession | None = None
+_DAP_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
 
 # Remote PDB session state
 remote_socket: socket_module.socket | None = None
@@ -384,6 +392,10 @@ def _is_local_process_alive() -> bool:
 def _is_remote_connected() -> bool:
     """True while the remote socket is open and its reader has not seen EOF."""
     return remote_socket is not None and not stream_eof.is_set()
+
+
+def _no_pdb() -> str:
+    return DAP_ACTIVE if dap else NO_SESSION_MSG
 
 
 def _session_alive() -> bool:
@@ -792,6 +804,8 @@ def _start_debug(
     global pdb_process, pdb_running, at_prompt, current_file, current_project_root, startup_pending
     global output_thread, current_args, current_use_pytest, stream_eof, pdb_output_queue
 
+    if dap:
+        return DAP_ACTIVE
     if pdb_running and _session_alive():
         where = f"{remote_host}:{remote_port}" if remote_mode else current_file
         return f"Debugging session already running for {where}. Use restart_debug or end_debug first."
@@ -901,6 +915,56 @@ def _start_debug(
 
 
 @_tool(_SESSION)
+def connect_dap(port: int, host: str = "127.0.0.1", timeout: float = 5) -> str:
+    """Attach to a trusted debugpy listener and wait up to timeout seconds for a stop.
+
+    For Ray use the worker's "Ray debugger is listening on" address or a local
+    tunnel to that port. Use dap_command for inspection and end_debug to detach.
+    """
+    global dap
+    if dap or (pdb_running and _session_alive()):
+        return "A debugger is already active. Use end_debug first."
+    if not 1 <= port <= 65535 or not 0 <= timeout <= 300:
+        return "Use a port from 1 to 65535 and timeout from 0 to 300 seconds."
+    if pdb_process is not None or remote_socket is not None:
+        end_debug()
+    try:
+        dap = DapSession(socket_module.create_connection((host, port), timeout=10))
+        dap.attach()
+    except (*_DAP_ERRORS, RequestError) as exc:
+        if dap:
+            dap.sock.close()
+            dap = None
+        return _truncate(f"Could not attach to debugpy at {host}:{port}: {exc}")
+    return dap_command("wait", timeout=timeout)
+
+
+@_tool(_SESSION)
+def dap_command(
+    action: Action, expression: str = "", frame_id: int | None = None, timeout: float = 5
+) -> str:
+    """Control the attached debugpy worker. Use stack to see frame IDs.
+
+    locals and evaluate use the top frame unless given frame_id. evaluate takes
+    a Python expression and can run code. next, stepIn, stepOut, continue and
+    wait return the next stop or running status after timeout seconds (0-300).
+    """
+    global dap
+    if not dap:
+        return "Use connect_dap first."
+    if not 0 <= timeout <= 300:
+        return "Use a timeout from 0 to 300 seconds."
+    try:
+        return _truncate(dap.command(action, expression, frame_id, timeout))
+    except RequestError as exc:
+        return _truncate(f"Debugger rejected {action}: {exc}")
+    except _DAP_ERRORS as exc:
+        dap.sock.close()
+        dap = None
+        return _truncate(f"DAP session closed: {exc}")
+
+
+@_tool(_SESSION)
 def connect_remote_debug(
     host: str = "localhost", port: int = 4444, timeout: int = 30, caveman_mode: bool = False
 ) -> str:
@@ -928,6 +992,8 @@ def connect_remote_debug(
 
     if not 1 <= port <= 65535:
         return "Error: port must be between 1 and 65535."
+    if dap:
+        return DAP_ACTIVE
     if pdb_running and _session_alive():
         if remote_mode:
             return f"Already connected to remote PDB at {remote_host}:{remote_port}. Use end_debug first."
@@ -1024,7 +1090,7 @@ def send_pdb_command(command: str, timeout: float | None = None) -> str:
     """
     global pdb_running
     if not pdb_running:
-        return NO_SESSION_MSG
+        return _no_pdb()
     if "\n" in command.strip():
         return "Error: send one command per call (no newlines). Use ';;' to chain pdb commands."
 
@@ -1052,7 +1118,7 @@ def get_output(timeout: float = 10.0) -> str:
     """
     global pdb_running, at_prompt
     if not pdb_running:
-        return NO_SESSION_MSG
+        return _no_pdb()
     if at_prompt and pdb_output_queue.empty() and _session_alive():
         return "[At (Pdb) prompt]"
     lines, saw_prompt = _collect_output(timeout)
@@ -1081,7 +1147,7 @@ def interrupt() -> str:
     currently executing; under pytest it raises KeyboardInterrupt in the test.
     """
     if not pdb_running:
-        return NO_SESSION_MSG
+        return _no_pdb()
     if remote_mode:
         return "interrupt is not supported for remote sessions; press Ctrl+C in the remote process's terminal."
     if at_prompt:
@@ -1112,7 +1178,7 @@ def set_breakpoint(file_path: str, line_number: int, condition: str = "") -> str
                    (e.g. ``i == 99`` or ``user is None``).
     """
     if not pdb_running:
-        return NO_SESSION_MSG
+        return _no_pdb()
     if remote_mode:
         target = f"{file_path}:{line_number}"
     else:
@@ -1139,7 +1205,7 @@ def clear_breakpoint(file_path: str, line_number: int) -> str:
         line_number: Line number of the breakpoint to clear.
     """
     if not pdb_running:
-        return NO_SESSION_MSG
+        return _no_pdb()
     abs_file_path = None
     if remote_mode:
         target = f"{file_path}:{line_number}"
@@ -1162,6 +1228,8 @@ def clear_breakpoint(file_path: str, line_number: int) -> str:
 @_tool(_READ_ONLY)
 def list_breakpoints() -> str:
     """List breakpoints known to PDB alongside those tracked for restarts."""
+    if dap:
+        return DAP_ACTIVE
     tracked = _format_tracked_breakpoints()
     tracked_text = "\n".join(tracked) if tracked else "None"
     if not pdb_running:
@@ -1180,6 +1248,8 @@ def restart_debug() -> str:
     With pytest breakpoints, pause at test entry so they can fire before
     the failure. Send "c" to continue. Compact mode is preserved.
     """
+    if dap:
+        return DAP_ACTIVE
     keep_caveman = caveman_mode
     if remote_mode:
         host, port = remote_host, remote_port
@@ -1252,7 +1322,7 @@ def examine_variable(variable_name: str, include_attrs: bool = False, max_chars:
         max_chars: Truncate the repr / pretty-print beyond this many characters.
     """
     if not pdb_running:
-        return NO_SESSION_MSG
+        return _no_pdb()
     expr = variable_name.strip()
     if not expr or "\n" in expr:
         return "Error: variable_name must be a single-line expression."
@@ -1270,6 +1340,8 @@ def examine_variable(variable_name: str, include_attrs: bool = False, max_chars:
 def get_debug_status() -> str:
     """Get the current status of the debugging session and tracked state."""
     global pdb_running
+    if dap:
+        return dap_command("wait", timeout=0.01)
     if pdb_running and not _session_alive():
         pdb_running = False
         output = _format_output(_drain_queue())
@@ -1313,7 +1385,17 @@ def get_debug_status() -> str:
 
 @_tool(_ENDS_SESSION)
 def end_debug() -> str:
-    """End the current debugging session (local process or remote connection)."""
+    """End local or remote PDB, or detach from debugpy and allow its worker to run."""
+    global dap
+    if dap:
+        session, dap = dap, None
+        try:
+            session.disconnect()
+        except ConnectionError:
+            pass  # debugpy can send terminated before the disconnect response
+        except (*_DAP_ERRORS, RequestError) as exc:
+            return _truncate(f"DAP socket closed without confirmed detach: {exc}")
+        return "Detached from debugpy."
     global pdb_process, pdb_running, output_thread, at_prompt, pending_breakpoint_command, startup_pending
 
     if not pdb_running and pdb_process is None and remote_socket is None:
@@ -1373,7 +1455,7 @@ def end_debug() -> str:
 
 def cleanup() -> None:
     """Make sure the debuggee / socket does not outlive the server."""
-    if pdb_running or pdb_process is not None or remote_socket is not None:
+    if dap or pdb_running or pdb_process is not None or remote_socket is not None:
         end_debug()
 
 
