@@ -164,8 +164,8 @@ def test_pytest_mode_all_passing_explains(session, tmp_path):
     (tmp_path / "requirements.txt").touch()
     (tmp_path / "test_ok.py").write_text("def test_ok():\n    assert True\n")
     out = session.start_debug(str(tmp_path / "test_ok.py"), use_pytest=True)
-    assert "exited before reaching a prompt" in out
-    assert "nothing to debug" in out
+    assert out.startswith("pytest finished successfully")
+    assert not session.pdb_running
 
 
 @posix_only
@@ -395,3 +395,60 @@ def test_remote_closed_during_connect(session, monkeypatch):
     assert "server stopped" in result
     assert not session.pdb_running
     assert client.fileno() == -1
+
+
+def test_pytest_exact_case_and_replay_through_mcp(stdio_client, tmp_path):
+    (tmp_path / "requirements.txt").touch()
+    path = tmp_path / "test_cart.py"
+    path.write_text(
+        "import pytest\n"
+        "def price(qty):\n"
+        "    return 19 * qty\n"
+        "class TestCart:\n"
+        "    @pytest.mark.parametrize('qty', [1, 2], ids=['first', 'two / large'])\n"
+        "    def test_price(self, qty):\n"
+        "        total = price(qty)\n"
+        "        assert total == 42\n"
+    )
+    node = f"{path}::TestCart::test_price[two / large]"
+    c = stdio_client
+    c.call(1, "start_debug", file_path=node, caveman_mode=True)
+    assert "assert 38 == 42" in c.text(1), c.text(1)
+    assert "test session starts" not in c.text(1)
+    c.call(2, "send_pdb_command", command="p total")
+    assert c.text(2).strip().endswith("38")
+    c.call(3, "set_breakpoint", file_path=path.name, line_number=3, condition="qty == 2")
+    assert "Breakpoint #1" in c.text(3)
+    c.call(4, "restart_debug")
+    assert "test_cart.py::TestCart::test_price[two / large]" in c.text(4)
+    assert _location(c.text(4)) == "test_cart.py(7)", c.text(4)
+    c.call(5, "send_pdb_command", command="c")
+    assert _location(c.text(5)) == "test_cart.py(3)", c.text(5)
+    c.call(6, "send_pdb_command", command="p qty")
+    assert c.text(6).strip().endswith("2")
+    c.call(7, "end_debug")
+    c.wait(7)
+
+
+def test_pytest_missing_case_never_runs_the_file(session, tmp_path):
+    path = tmp_path / "test_x.py"
+    path.write_text("def test_other():\n    assert False\n")
+    out = session.start_debug(f"{path}::test_missing", use_pytest=True)
+    assert "ERROR: not found" in out, out
+    assert "nothing to debug" not in out
+    assert not session.pdb_running
+
+
+def test_delayed_pytest_replay_restores_breakpoints_once(session, tmp_path, monkeypatch):
+    path = tmp_path / "test_x.py"
+    path.write_text("def test_x():\n    value = 41\n    value += 1\n    assert value == 0\n")
+    session.start_debug(f"{path}::test_x")
+    assert "Breakpoint #1" in session.set_breakpoint(path.name, 3)
+    monkeypatch.setattr(session, "STARTUP_TIMEOUT", 0)
+    assert "Use get_output" in session.restart_debug()
+    assert _location(session.get_output()) == "test_x.py(2)"
+    assert _location(session.send_pdb_command("c")) == "test_x.py(3)"
+    assert "cleared" in session.clear_breakpoint(path.name, 3)
+    assert not session.breakpoints
+    assert "Use get_output" in session.restart_debug()
+    assert _location(session.get_output()) == "test_x.py(4)"

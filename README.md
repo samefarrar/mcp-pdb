@@ -1,9 +1,15 @@
-# MCP-PDB: Python Debugger Interface for Claude/LLMs
+# MCP-PDB for Python coding agents
 
 ![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
 
-MCP-PDB provides tools for using Python's debugger (pdb) with Claude and other LLMs through the Model Context Protocol (MCP). This was inspired by [debug-gym](https://microsoft.github.io/debug-gym/) by Microsoft, which showed gains in various coding benchmarks by providing a coding agent access to a python debugger.
+MCP-PDB lets an agent pause a Python program, inspect its state across
+several calls and step through the code. It uses Python’s built-in debugger
+through the Model Context Protocol (MCP). Inspired by [debug-gym](https://microsoft.github.io/debug-gym/).
+
+Start with the test report. If it explains the failure, fix the code and rerun
+the test. Use the debugger when the report shows a wrong result and you need
+to inspect the inputs or follow a branch inside a function that already returned.
 
 ## ⚠️ Security Warning
 
@@ -11,9 +17,19 @@ This tool executes Python code through the debugger. Use in trusted environments
 
 ## Installation
 
-Works best with [uv](https://docs.astral.sh/uv/getting-started/features/)
+### Codex or Claude Code with a local checkout
 
-### Claude Code
+To use the exact-test workflow below before the next release, choose the
+command for your client. Replace the example path with the absolute path
+to this checkout. [uv](https://docs.astral.sh/uv/) runs the server from
+that project and keeps the client’s working directory.
+
+```bash
+codex mcp add mcp-pdb -- uv run --project /path/to/mcp-pdb mcp-pdb
+claude mcp add mcp-pdb -- uv run --project /path/to/mcp-pdb mcp-pdb
+```
+
+### Claude Code with the published package
 ```bash
 # Install the MCP server
 claude mcp add mcp-pdb -- uv run --with mcp-pdb mcp-pdb
@@ -41,11 +57,32 @@ claude mcp add mcp-pdb -- uv run --python 3.13 --with mcp-pdb mcp-pdb
 }
 ```
 
+## Debug one failing pytest case
+
+Copy the test ID after `FAILED` from pytest’s report. Keep any class name
+and parameter label. Use an absolute file path if the server started outside
+the project. These are MCP tool calls.
+
+```python
+start_debug("tests/test_cart.py::TestCart::test_price[two]", caveman_mode=True)
+send_pdb_command("p total")            # See the result at the failing assertion.
+set_breakpoint("src/cart.py", 12)      # Stop inside the calculation on the next run.
+restart_debug()                       # Pause at test entry and restore breakpoints.
+send_pdb_command("c")                 # Continue to the breakpoint.
+send_pdb_command("p (unit, qty)")     # Inspect inputs in the same frame.
+end_debug()
+```
+
+A restart runs the test again, including its side effects. With saved
+breakpoints, pytest pauses at the start of each selected test body, after
+fixture setup. Clear the breakpoints to go back to stopping only on failure.
+Use `args="--trace"` to step from test entry on the first run.
+
 ## Available Tools
 
 | Tool | Description |
 |------|-------------|
-| `start_debug(file_path, use_pytest, args, caveman_mode)` | Start a local debugging session for a Python file |
+| `start_debug(file_path, use_pytest, args, caveman_mode)` | Debug a Python file or a pytest ID such as `tests/test_x.py::test_a` |
 | `connect_remote_debug(host, port, timeout, caveman_mode)` | Connect to a remote PDB session over TCP |
 | `send_pdb_command(command, timeout)` | Send a command to the running PDB instance (local or remote) |
 | `get_output(timeout)` | Wait for more output without sending a command (e.g. after a long `c`) |

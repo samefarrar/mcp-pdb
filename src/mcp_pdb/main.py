@@ -51,13 +51,12 @@ except PackageNotFoundError:  # running from a source tree without metadata
     __version__ = "0+unknown"
 
 _INSTRUCTIONS = """\
-Drive Python's pdb. Typical loop: start_debug (or connect_remote_debug) ->
-set_breakpoint -> send_pdb_command("c") -> examine_variable / send_pdb_command
-("n", "s", "w", "p expr") -> end_debug. Every call returns as soon as pdb is
-back at its prompt; if a command reports the program is still running, call
-get_output to keep waiting or interrupt to pause it. Breakpoints (including
-ones set with raw `b` commands) are restored by restart_debug. Pass
-caveman_mode=True to start_debug for compact output.
+Use pdb to inspect a live Python frame across calls.
+For a failing pytest case, pass its exact ID to start_debug("tests/test_cart.py::test_total",
+caveman_mode=True). Inspect with send_pdb_command("p total") or examine_variable.
+To replay before the failure, set_breakpoint, restart_debug, then send_pdb_command("c").
+For a script, start_debug pauses before the first line. If still running, use get_output
+or interrupt. Call end_debug when finished.
 """
 
 mcp = MCPServer("mcp-pdb", version=__version__, instructions=_INSTRUCTIONS)
@@ -151,8 +150,9 @@ _SKIP_INTERNALS_CMD = (
 pdb_process: subprocess.Popen[bytes] | None = None
 pdb_output_queue: queue.Queue[str] = queue.Queue()
 pdb_running = False
+startup_pending = False
 at_prompt = False  # True when the last read ended on a (Pdb) prompt
-current_file: str | None = None  # absolute path of the file being debugged
+current_file: str | None = None  # absolute file path including any pytest selector
 current_project_root: str | None = None
 current_args = ""
 pending_breakpoint_command = ""
@@ -728,14 +728,18 @@ def _build_command(
     return [python_exe, "-m", *module, target, *parsed_args], env
 
 
-def _restore_breakpoints() -> str:
-    """Re-send tracked breakpoints belonging to the current project."""
-    todo = [
+def _project_breakpoints() -> list[tuple[str, int, dict[str, Any]]]:
+    return [
         (abs_path, line, data)
         for abs_path, lines in breakpoints.items()
         for line, data in lines.items()
         if data.get("project_root") in (None, current_project_root)
     ]
+
+
+def _restore_breakpoints() -> str:
+    """Re-send tracked breakpoints belonging to the current project."""
+    todo = _project_breakpoints()
     if not todo:
         return ""
     out = ["--- Restoring Breakpoints ---"]
@@ -753,6 +757,15 @@ def _restore_breakpoints() -> str:
     return "\n".join(out)
 
 
+def _finish_startup() -> str:
+    """Initialize the first local prompt, including one received after a timeout."""
+    global startup_pending
+    startup_pending = False
+    if not current_use_pytest:  # pytest turns SIGINT into its own pdb entry
+        send_to_pdb(_SKIP_INTERNALS_CMD)
+    return _restore_breakpoints()
+
+
 # --- MCP tools --------------------------------------------------------------
 
 
@@ -760,24 +773,23 @@ def _restore_breakpoints() -> str:
 def start_debug(
     file_path: str, use_pytest: bool = False, args: str = "", caveman_mode: bool = False
 ) -> str:
-    """Start a local debugging session on a Python file within its project.
-
-    The runner is picked automatically: ``uv run`` for projects with a
-    pyproject.toml (when uv is installed), else the project's virtualenv,
-    else the system Python.  Breakpoints tracked for this project from
-    earlier sessions are restored.
+    """Pause a Python script at entry or a pytest case at its failure.
 
     Args:
-        file_path: Path to the Python file or test module to debug.
-        use_pytest: If True, run under ``pytest --pdb`` (stops at the first failure).
-        args: Extra arguments for the script or pytest, shell-quoted
-              (e.g. ``-k "test_a or test_b" -x``).
-        caveman_mode: Compact output (default False).  When True: no source
-              window after navigation commands, no dir() listing in
-              examine_variable unless include_attrs=True, and bare (Pdb)
-              prompts stripped.  Persists across restart_debug.
+        file_path: Python path or exact pytest ID such as tests/test_x.py::TestX::test_a[case].
+            A :: selector automatically enables pytest. Use an absolute path outside the server cwd.
+        use_pytest: Run a whole file under pytest --pdb. Pass args="--trace" to step from test entry.
+        args: Shell-quoted script or pytest arguments, e.g. '-k "test_a or test_b" -x'.
+        caveman_mode: Compact output. Omit prompts, pytest header, source windows
+            and automatic attribute listings. Preserved on restart.
     """
-    global pdb_process, pdb_running, at_prompt, current_file, current_project_root
+    return _start_debug(file_path, use_pytest, args, caveman_mode, restarting=False)
+
+
+def _start_debug(
+    file_path: str, use_pytest: bool, args: str, caveman_mode: bool, *, restarting: bool
+) -> str:
+    global pdb_process, pdb_running, at_prompt, current_file, current_project_root, startup_pending
     global output_thread, current_args, current_use_pytest, stream_eof, pdb_output_queue
 
     if pdb_running and _session_alive():
@@ -788,7 +800,11 @@ def start_debug(
     pdb_running = False
     _set_caveman(caveman_mode)
 
-    abs_file_path = _resolve_file(file_path)
+    path, separator, selector = file_path.partition("::")
+    if separator and not selector.strip():
+        return "Error: missing pytest test name after ::."
+    use_pytest = use_pytest or bool(separator)
+    abs_file_path = _resolve_file(path)
     if not abs_file_path:
         return f"Error: File not found at '{file_path}' (checked as given, and under CWD, src/, tests/, lib/)."
 
@@ -799,10 +815,16 @@ def start_debug(
         return f"Error in arguments: {e}"
 
     current_project_root = project_root
-    current_file = abs_file_path
+    current_file = abs_file_path + separator + selector
     current_args = args
     current_use_pytest = use_pytest
-    target = _relpath_for_pdb(abs_file_path)
+    target = _relpath_for_pdb(abs_file_path) + separator + selector
+    replay = restarting and use_pytest and bool(_project_breakpoints())
+    if replay and "--trace" not in parsed_args:
+        # Post-mortem debugging starts too late to hit the restored breakpoints.
+        parsed_args.insert(0, "--trace")
+    if use_pytest and caveman_mode:
+        parsed_args.insert(0, "-q")
 
     built = _build_command(project_root, target, use_pytest, parsed_args)
     if isinstance(built, str):
@@ -840,6 +862,7 @@ def start_debug(
     output_thread.start()
     pdb_running = True
 
+    startup_pending = True
     lines, saw_prompt = _collect_output(STARTUP_TIMEOUT)
     at_prompt = saw_prompt
     initial_output = _format_output(lines)
@@ -851,10 +874,13 @@ def start_debug(
             rest = _format_output(_drain_queue())
             pdb_running = False
             hint = ""
+            if use_pytest and proc.returncode == 0:
+                return _truncate(
+                    f"pytest finished successfully for {target}. No failure to debug.\n"
+                    f"{initial_output}{rest}"
+                )
             if use_pytest and "No module named pytest" in initial_output:
                 hint = "\npytest is not installed in the target Python environment."
-            elif use_pytest:
-                hint = "\n(Under pytest --pdb, pdb only opens on a failure or error; if every test passed there is nothing to debug.)"
             return (
                 f"Error: PDB process exited before reaching a prompt (code {proc.returncode}).\n"
                 f"Command: {cmd_str}\nWorking dir: {project_root}\n"
@@ -865,11 +891,9 @@ def start_debug(
             "program is still running. Use get_output to wait for it.]"
         )
 
-    restored = ""
-    if saw_prompt:
-        if not use_pytest:  # pytest turns SIGINT into its own pdb entry
-            send_to_pdb(_SKIP_INTERNALS_CMD)
-        restored = _restore_breakpoints()
+    restored = _finish_startup() if saw_prompt else ""
+    if replay and saw_prompt:
+        restored += '\nUse send_pdb_command("c") to continue to the next breakpoint or test.'
     return _truncate(
         f"Debugging session started for {target} (in {project_root})\n\n"
         f"{initial_output}\n{restored}"
@@ -1038,6 +1062,8 @@ def get_output(timeout: float = 10.0) -> str:
         output += "\n" + _format_output(_drain_queue())
         pdb_running = False
         return _truncate(output) + _session_ended_notice()
+    if saw_prompt and startup_pending:
+        output += "\n" + _finish_startup()
     if at_prompt:
         status = "[At (Pdb) prompt]"
     else:
@@ -1149,8 +1175,8 @@ def list_breakpoints() -> str:
 def restart_debug() -> str:
     """Restart the session with the same file/args/pytest flag (or reconnect remote).
 
-    Tracked breakpoints - in any file of the project - are restored, and
-    caveman_mode is preserved.
+    With pytest breakpoints, pause at test entry so they can fire before
+    the failure. Send "c" to continue. Compact mode is preserved.
     """
     keep_caveman = caveman_mode
     if remote_mode:
@@ -1163,9 +1189,7 @@ def restart_debug() -> str:
         return "No debugging session was previously started to restart."
     file_to_debug, args_to_use, use_pytest = current_file, current_args, current_use_pytest
     end_result = end_debug() if pdb_running or _is_local_process_alive() else "Previous session had already ended."
-    start_result = start_debug(
-        file_path=file_to_debug, use_pytest=use_pytest, args=args_to_use, caveman_mode=keep_caveman
-    )
+    start_result = _start_debug(file_to_debug, use_pytest, args_to_use, keep_caveman, restarting=True)
     return f"--- Restart ---\nPrevious session: {end_result}\n\n{start_result}"
 
 
@@ -1288,7 +1312,7 @@ def get_debug_status() -> str:
 @_tool(_ENDS_SESSION)
 def end_debug() -> str:
     """End the current debugging session (local process or remote connection)."""
-    global pdb_process, pdb_running, output_thread, at_prompt, pending_breakpoint_command
+    global pdb_process, pdb_running, output_thread, at_prompt, pending_breakpoint_command, startup_pending
 
     if not pdb_running and pdb_process is None and remote_socket is None:
         return "No active debugging session to end."
@@ -1327,6 +1351,7 @@ def end_debug() -> str:
             _signal_group(proc, signal.SIGKILL)
 
     pdb_process = None
+    startup_pending = False
     pending_breakpoint_command = ""
     pdb_running = False
     at_prompt = False
