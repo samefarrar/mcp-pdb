@@ -19,7 +19,7 @@ This tool executes Python code through the debugger. Use in trusted environments
 
 ### Codex or Claude Code with a local checkout
 
-To use the exact-test workflow below before the next release, choose the
+To use exact pytest IDs or debugpy before the next release, choose the
 command for your client. Replace the example path with the absolute path
 to this checkout. [uv](https://docs.astral.sh/uv/) runs the server from
 that project and keeps the client’s working directory.
@@ -83,6 +83,8 @@ Use `args="--trace"` to step from test entry on the first run.
 | Tool | Description |
 |------|-------------|
 | `start_debug(file_path, use_pytest, args, caveman_mode)` | Debug a Python file or a pytest ID such as `tests/test_x.py::test_a` |
+| `connect_dap(port, host, timeout)` | Attach to debugpy on a paused Ray worker or another Python process |
+| `dap_command(action, expression, frame_id, timeout)` | Inspect a debugpy stack, evaluate expressions, step or continue |
 | `connect_remote_debug(host, port, timeout, caveman_mode)` | Connect to a remote PDB session over TCP |
 | `send_pdb_command(command, timeout)` | Send a command to the running PDB instance (local or remote) |
 | `get_output(timeout)` | Wait for more output without sending a command (e.g. after a long `c`) |
@@ -93,7 +95,7 @@ Use `args="--trace"` to step from test entry on the first run.
 | `restart_debug()` | Restart/reconnect, restoring breakpoints and `caveman_mode` |
 | `examine_variable(variable_name, include_attrs, max_chars)` | Type, length, value and attributes of an expression in one round-trip |
 | `get_debug_status()` | Show the current state of the debugging session |
-| `end_debug()` | End the session (kills the debuggee's whole process group; closes the socket for remote) |
+| `end_debug()` | Kill the local process group, quit remote PDB or detach from debugpy |
 
 ### How waiting works
 
@@ -181,7 +183,54 @@ PYTHONBREAKPOINT=mcp_pdb.rpdb.set_trace python script.py
 pytest --pdb --pdbcls=mcp_pdb.rpdb:Debugger
 ```
 
-### Debug a Ray task or actor
+### Debug a Ray task or actor with debugpy
+
+Use [Ray's distributed debugger](https://docs.ray.io/en/latest/ray-observability/ray-distributed-debugger.html)
+with `debugpy` installed in the worker environment. Keep the worker on a
+trusted network. Anyone with access to its debugger port can run code.
+For a remote worker, forward its port over SSH and connect to the local end.
+
+Put `breakpoint()` in a task or actor method. For a crash, enable
+`RAY_DEBUG_POST_MORTEM=1` on the workers before starting the job. On Python
+3.13 we also needed `PYDEVD_USE_SYS_MONITORING=NO` to see the failed frame.
+This example pauses at the exception.
+
+```python
+import ray
+
+ray.init(runtime_env={"env_vars": {
+    "RAY_DEBUG_POST_MORTEM": "1",
+    "PYDEVD_USE_SYS_MONITORING": "NO",
+}})
+
+@ray.remote
+def square(x):
+    if x < 0:
+        raise ValueError("negative input")
+    return x * x
+
+ray.get(square.remote(-4))
+```
+
+Find `Ray debugger is listening on` in the worker log. Use that worker's
+address and port (or the forwarded port) in these MCP calls. Leave other
+debugger clients disconnected.
+
+```python
+connect_dap(port=58263, host="127.0.0.1")  # Replace with the worker endpoint.
+dap_command("locals")                     # x = -4
+dap_command("evaluate", expression="x < 0")
+end_debug()                               # Detach and let Ray report the failure.
+```
+
+At a live breakpoint use `next`, `stepIn`, `stepOut` or `continue` as the
+action. If the worker keeps running, use `dap_command("wait")` for its next
+stop. To inspect a caller, take its ID from `dap_command("stack")` and pass
+`frame_id` to `locals` or `evaluate`. IDs apply only to the current stop.
+Detach before switching workers. PDB commands and breakpoint tools apply
+only to PDB sessions.
+
+### Ray's legacy PDB mode
 
 MCP-PDB works with [Ray's legacy PDB mode](https://docs.ray.io/en/latest/ray-observability/user-guides/debug-apps/ray-debugging.html).
 Ray has deprecated this mode and its default debugger uses a different protocol.

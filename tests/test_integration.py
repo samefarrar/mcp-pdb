@@ -5,12 +5,14 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import textwrap
 import threading
 import time
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -299,6 +301,8 @@ def test_mcp_tool_listing_and_plain_text_results(stdio_client):
     c.request(1, "tools/list")
     tools = {t["name"]: t for t in c.wait(1)[0]["result"]["tools"]}
     assert {"start_debug", "get_output", "interrupt", "end_debug"} <= set(tools)
+    assert "connect_dap" in tools
+    assert "evaluate" in tools["dap_command"]["inputSchema"]["properties"]["action"]["enum"]
     assert all("outputSchema" not in t for t in tools.values())
     assert tools["list_breakpoints"]["annotations"]["readOnlyHint"] is True
     assert tools["end_debug"]["annotations"]["destructiveHint"] is True
@@ -359,8 +363,6 @@ def test_status_returns_final_output_after_timeout(session, project):
     [(b"(Pdb) \r\n42\n(Pdb) ", "42"), (b"(Pdb) 42\n(Pdb) ", "42"), (b"(Pdb) (Pdb) ", "")],
 )
 def test_remote_queued_command_and_disconnect(session, monkeypatch, response, expected):
-    import socket
-
     peer, client = socket.socketpair()
     monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: client)
     with peer:
@@ -384,8 +386,6 @@ def test_remote_queued_command_and_disconnect(session, monkeypatch, response, ex
 
 
 def test_remote_closed_during_connect(session, monkeypatch):
-    import socket
-
     peer, client = socket.socketpair()
     peer.sendall(b"server stopped\n")
     peer.close()
@@ -452,3 +452,98 @@ def test_delayed_pytest_replay_restores_breakpoints_once(session, tmp_path, monk
     assert not session.breakpoints
     assert "Use get_output" in session.restart_debug()
     assert _location(session.get_output()) == "test_x.py(4)"
+
+
+def _dap_packet(**message):
+    body = json.dumps(message, ensure_ascii=False).encode()
+    return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+
+
+def test_dap_debugpy_session(session, monkeypatch):
+    monkeypatch.setattr(session, "current_file", "previous.py")
+    client, peer = socket.socketpair()
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: client)
+
+    def reply(seq, **body):
+        return _dap_packet(type="response", request_seq=seq, success=True, body=body)
+
+    frame = {"name": "square", "line": 8, "id": 42, "source": {"path": "job.py"}}
+    stop = _dap_packet(type="event", event="stopped", body={"threadId": 9, "reason": "exception"})
+    with peer:
+        # debugpy can stop before it acknowledges attach.
+        peer.sendall(
+            reply(1)
+            + _dap_packet(type="event", event="initialized")
+            + reply(3)
+            + reply(4)
+            + stop
+            + reply(2)
+            + reply(5, stackFrames=[frame])
+        )
+        assert "[42] square at job.py:8" in session.connect_dap(5678)
+        assert "DAP session active" in session.start_debug("job.py")
+        assert "DAP session active" in session.restart_debug()
+        assert "already active" in session.connect_dap(5679)
+        assert "DAP session active" in session.connect_remote_debug()
+        peer.sendall(
+            _dap_packet(type="response", request_seq=6, success=False, message="no such name")
+            + reply(7, scopes=[{"name": "Locals", "variablesReference": 12}])
+            + reply(8, variables=[{"name": "x", "value": "-4"}])
+        )
+        assert "no such name" in session.dap_command("evaluate", expression="y", frame_id=42)
+        assert "x = -4" in session.dap_command("locals", frame_id=42)
+        peer.sendall(reply(9) + stop[:12])
+        assert "Running" in session.dap_command("continue", timeout=0.01)
+        peer.sendall(stop[12:] + reply(10, stackFrames=[frame]) + reply(11, result="16"))
+        assert "Stopped (exception)" in session.dap_command("wait", timeout=0)
+        assert session.dap_command("evaluate", expression="x*x", frame_id=42) == "16"
+        with patch.object(session.dap, "_read", side_effect=TimeoutError):
+            assert "Still attached" in session.dap_command(
+                "evaluate", expression="slow()", frame_id=42
+            )
+        peer.sendall(reply(12, result="late") + reply(13, result="-4") + reply(14))
+        assert session.dap_command("evaluate", expression="x", frame_id=42) == "-4"
+        assert "Detached" in session.end_debug()
+        assert "No debugging session" in session.restart_debug()
+        assert session.dap is None
+        with peer.makefile("rb") as stream:
+            requests = []
+            while header := stream.readline():
+                size = int(header.split(b":")[1])
+                assert stream.readline() == b"\r\n"
+                requests.append(json.loads(stream.read(size)))
+        assert [r["command"] for r in requests] == [
+            "initialize",
+            "attach",
+            "setExceptionBreakpoints",
+            "configurationDone",
+            "stackTrace",
+            "evaluate",
+            "scopes",
+            "variables",
+            "continue",
+            "stackTrace",
+            "evaluate",
+            "evaluate",
+            "evaluate",
+            "disconnect",
+        ]
+        assert requests[2]["arguments"]["filters"] == ["uncaught"]
+        assert requests[7]["arguments"]["variablesReference"] == 12
+        assert requests[8]["arguments"]["threadId"] == 9
+        assert requests[10]["arguments"]["frameId"] == 42
+        assert requests[-1]["arguments"]["terminateDebuggee"] is False
+
+
+@pytest.mark.parametrize(
+    "data", [b"", b"Content-Length: 999999999\r\n\r\n", b"Content-Length: 1\r\n\r\n{"]
+)
+def test_bad_dap_attach_releases_session(session, monkeypatch, data):
+    client, peer = socket.socketpair()
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: client)
+    with peer:
+        peer.sendall(data)
+        peer.shutdown(socket.SHUT_WR)
+        assert "Could not attach" in session.connect_dap(5678)
+        assert session.dap is None
+        assert client.fileno() == -1
