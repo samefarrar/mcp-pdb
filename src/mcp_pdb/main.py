@@ -911,8 +911,10 @@ def connect_remote_debug(
     starts once the client connects.  Commands sent before the remote side
     reaches a prompt queue on the socket.
 
-    Works with ``rpdb script.py`` (dual terminal + agent session) and
-    ``remote_pdb.RemotePdb().set_trace()``.
+    Works with ``rpdb script.py`` (dual terminal + agent session),
+    ``remote_pdb.RemotePdb().set_trace()`` and Ray workers using
+    ``RAY_DEBUG=legacy``. For Ray, use the port in the worker's
+    ``RemotePdb session open`` message at each stop. Continuing disconnects.
 
     Args:
         host: Hostname or IP of the remote pdb (default "localhost").
