@@ -181,6 +181,38 @@ PYTHONBREAKPOINT=mcp_pdb.rpdb.set_trace python script.py
 pytest --pdb --pdbcls=mcp_pdb.rpdb:Debugger
 ```
 
+### Debug a Ray task or actor
+
+MCP-PDB works with [Ray's legacy PDB mode](https://docs.ray.io/en/latest/ray-observability/user-guides/debug-apps/ray-debugging.html).
+Ray has deprecated this mode and its default debugger uses a different protocol.
+Set `RAY_DEBUG=legacy` on the workers and put `breakpoint()` inside the task
+or actor method. Run this example on the same machine as MCP-PDB.
+
+```python
+import ray
+
+ray.init(runtime_env={"env_vars": {"RAY_DEBUG": "legacy"}})
+
+@ray.remote
+def square(x):
+    breakpoint()
+    return x * x
+
+print(ray.get(square.remote(7)))
+```
+
+When the worker logs `RemotePdb session open at localhost:57255`, use the
+port it printed in these MCP calls. Only one client can attach, so leave
+`ray debug` closed.
+
+```python
+connect_remote_debug(host="127.0.0.1", port=57255)
+send_pdb_command("p x")  # 7
+send_pdb_command("c")    # Ray closes the connection and the task returns 49.
+```
+
+For the next stop, connect again using the new port in the worker log.
+
 ### Manual remote-pdb setup
 
 If you need to attach to an already-running process without using `rpdb`:
