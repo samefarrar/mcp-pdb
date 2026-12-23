@@ -14,6 +14,7 @@ may write to stdout - all diagnostics go through ``log`` (stderr).
 from __future__ import annotations
 
 import atexit
+import codecs
 import contextlib
 import functools
 import logging
@@ -105,7 +106,8 @@ STARTUP_TIMEOUT = 60.0  # first prompt (uv may need to sync an env first)
 MAX_OUTPUT_CHARS = 20_000  # per tool result; middle is elided beyond this
 
 # Matches "(Pdb) " and nested-debugger prompts such as "((Pdb)) ".
-_PROMPT_RE = re.compile(r"\(+Pdb\)+\s*$")
+_PROMPT_RE = re.compile(r"(?<!\()\(+Pdb\)+\s*$")
+_PARTIAL_PROMPT_RE = re.compile(r"\((?:P|Pd|Pdb)?$")
 _PROMPT_PREFIX_RE = re.compile(r"^\(+Pdb\)+ ")
 _BP_SET_RE = re.compile(r"^(?:\(+Pdb\)+ )?Breakpoint (\d+) at (.+):(\d+)\s*$", re.M)
 _BP_DEL_RE = re.compile(
@@ -153,6 +155,7 @@ at_prompt = False  # True when the last read ended on a (Pdb) prompt
 current_file: str | None = None  # absolute path of the file being debugged
 current_project_root: str | None = None
 current_args = ""
+pending_breakpoint_command = ""
 current_use_pytest = False
 output_thread: threading.Thread | None = None
 caveman_mode = False  # compact output when True
@@ -170,17 +173,14 @@ remote_socket: socket_module.socket | None = None
 remote_mode = False
 remote_host = ""
 remote_port = 0
+queued_prompts = 0  # earlier stops still owed when remote commands are queued
 
 
 # --- Output plumbing --------------------------------------------------------
 
 
-def _decode(data: bytes) -> str:
-    return data.decode("utf-8", errors="replace").rstrip("\r")
-
-
 def _is_prompt(line: str) -> bool:
-    return bool(_PROMPT_RE.search(line))
+    return "Pdb" in line and bool(_PROMPT_RE.search(line))
 
 
 def _pump_stream(
@@ -198,7 +198,15 @@ def _pump_stream(
     when it looks like a prompt, or when ``more_pending`` reports that no
     further bytes are arriving (e.g. an ``input()`` prompt from user code).
     """
-    buf = b""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buf = ""
+    omitted = 0
+
+    def emit(line: str) -> None:
+        nonlocal omitted
+        output_queue.put(_truncate(line.rstrip("\r"), omitted=omitted))
+        omitted = 0
+
     try:
         while True:
             try:
@@ -208,20 +216,30 @@ def _pump_stream(
                 break
             if not chunk:
                 break
-            buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                output_queue.put(_decode(line))
-            if buf:
-                text = _decode(buf)
-                if _is_prompt(text) or (more_pending is not None and not more_pending()):
-                    output_queue.put(text)
-                    buf = b""
+            parts = decoder.decode(chunk).split("\n")
+            parts[0] = buf + parts[0]
+            for line in parts[:-1]:
+                emit(line)
+            buf = parts[-1]
+            # Bound work even for megabytes of output without a newline.
+            if len(buf) > 2 * MAX_OUTPUT_CHARS:
+                omitted += len(buf) - 2 * MAX_OUTPUT_CHARS
+                buf = buf[:MAX_OUTPUT_CHARS] + buf[-MAX_OUTPUT_CHARS:]
+            if not buf or decoder.getstate()[0]:
+                continue
+            if _is_prompt(buf) or (
+                more_pending is not None
+                and not more_pending()
+                and not _PARTIAL_PROMPT_RE.search(buf)
+            ):
+                emit(buf)
+                buf = ""
     except Exception:
         log.exception("%s reader: unexpected error", label)
     finally:
+        buf += decoder.decode(b"", final=True)
         if buf:
-            output_queue.put(_decode(buf))
+            emit(buf)
         if eof_event is not None:
             eof_event.set()
         log.debug("%s reader thread finished.", label)
@@ -276,6 +294,21 @@ def _drain_queue() -> list[str]:
             return lines
 
 
+def _response_prompt(line: str) -> bool:
+    global queued_prompts
+    # A queued command can follow the previous prompt in the same TCP read.
+    while remote_mode and queued_prompts:
+        prefix = _PROMPT_PREFIX_RE.match(line)
+        if prefix:
+            line = line[prefix.end():]
+            queued_prompts -= 1
+        else:
+            if _is_prompt(line):
+                queued_prompts -= 1
+            return False
+    return _is_prompt(line)
+
+
 def _collect_output(timeout: float) -> tuple[list[str], bool]:
     """Collect queued lines until a prompt, EOF, or ``timeout`` seconds.
 
@@ -285,18 +318,14 @@ def _collect_output(timeout: float) -> tuple[list[str], bool]:
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0 or (stream_eof.is_set() and pdb_output_queue.empty()):
             return lines, False
         try:
             line = pdb_output_queue.get(timeout=min(remaining, 0.1))
         except queue.Empty:
-            # The reader puts its last line before setting the event, so an
-            # empty queue after the event means everything has been read.
-            if stream_eof.is_set() and pdb_output_queue.empty():
-                return lines, False
             continue
         lines.append(line)
-        if _is_prompt(line):
+        if _response_prompt(line):
             return lines, True
 
 
@@ -308,7 +337,9 @@ def _format_output(lines: list[str]) -> str:
     for line in lines:
         if _PROMPT_RE.fullmatch(line.strip()):
             continue
-        cleaned.append(_PROMPT_PREFIX_RE.sub("", line, count=1))
+        value = _PROMPT_PREFIX_RE.sub("", line, count=1)
+        if not _PROMPT_RE.fullmatch(value):
+            cleaned.append(value)
     return "\n".join(cleaned)
 
 
@@ -321,12 +352,15 @@ def get_pdb_output(timeout: float = 0.5) -> str:
     return _format_output(lines)
 
 
-def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS, *, omitted: int = 0) -> str:
     if len(text) <= limit:
         return text
     head = limit * 2 // 3
     tail = limit - head
-    omitted = len(text) - head - tail
+    omitted += len(text) - head - tail
+    # A long individual line may already have been shortened by the reader.
+    for marker in re.finditer(r"\n\n\[\.\.\. (\d{1,18}) characters omitted \.\.\.\]\n\n", text[head:-tail]):
+        omitted += int(marker[1]) - len(marker[0])
     return f"{text[:head]}\n\n[... {omitted} characters omitted ...]\n\n{text[-tail:]}"
 
 
@@ -362,7 +396,8 @@ def _clear_remote_state() -> None:
     Invariant: if ``remote_socket is None`` then ``remote_mode is False``
     and host/port are empty - there is no valid intermediate state.
     """
-    global remote_socket, remote_mode, remote_host, remote_port
+    global remote_socket, remote_mode, remote_host, remote_port, queued_prompts
+    queued_prompts = 0
     remote_socket = None
     remote_mode = False
     remote_host = ""
@@ -407,7 +442,7 @@ def _relpath_for_pdb(abs_path: str) -> str:
     return abs_path
 
 
-def _sync_breakpoints(output: str) -> None:
+def _sync_breakpoints(output: str, command: str = "") -> None:
     """Mirror pdb's own breakpoint confirmations into ``breakpoints``.
 
     This catches breakpoints set or cleared through raw ``send_pdb_command``
@@ -416,10 +451,30 @@ def _sync_breakpoints(output: str) -> None:
     """
     if remote_mode:
         return
-    for num, path, line in _BP_SET_RE.findall(output):
+    commands = command.split(";;")
+    if _command_word(command) == "condition":
+        args = commands[0].split(maxsplit=2)
+        if len(args) >= 2 and (
+            f"New condition set for breakpoint {args[1]}." in output
+            or f"Breakpoint {args[1]} is now unconditional." in output
+        ):
+            for file_bps in breakpoints.values():
+                for entry in file_bps.values():
+                    if entry.get("project_root") == current_project_root and entry.get("bp_number") == args[1]:
+                        entry["condition"] = args[2] if len(args) == 3 else None
+    confirmations = _BP_SET_RE.findall(output)
+    settings = [
+        cmd.partition(",")[2].strip() or None
+        for cmd in commands
+        if _command_word(cmd) in {"b", "break", "tbreak"} and len(cmd.split()) > 1
+    ]
+    for index, (num, path, line) in enumerate(confirmations):
         entry = breakpoints.setdefault(os.path.abspath(path), {}).setdefault(
             int(line), {"condition": None}
         )
+        # A failed command in a chain makes positional matching ambiguous.
+        if len(settings) == len(confirmations):
+            entry["condition"] = settings[index]
         entry["bp_number"] = num
         entry["project_root"] = current_project_root
     for num, path, line in _BP_DEL_RE.findall(output):
@@ -456,12 +511,12 @@ def send_to_pdb(command: str, timeout: float | None = None) -> str:
     ``timeout`` seconds pass.  Output that arrived *between* commands (e.g.
     the tail of a long ``continue``) is returned first rather than dropped.
     """
-    global pdb_running, at_prompt
+    global pdb_running, at_prompt, queued_prompts, pending_breakpoint_command
 
     if not _session_alive():
         if pdb_running:
             pdb_running = False
-            leftover = _format_output(_drain_queue())
+            leftover = _truncate(_format_output(_drain_queue()))
             return f"The debugging session has ended.\nFinal output:\n{leftover}"
         return NO_SESSION_MSG
 
@@ -478,6 +533,8 @@ def send_to_pdb(command: str, timeout: float | None = None) -> str:
     try:
         data = (command + "\n").encode("utf-8")
         if rsock is not None:
+            if not at_prompt and not any(_response_prompt(line) for line in pending):
+                queued_prompts += 1
             rsock.sendall(data)
         else:
             assert lproc is not None  # guaranteed by _session_alive()
@@ -496,15 +553,19 @@ def send_to_pdb(command: str, timeout: float | None = None) -> str:
             _clear_remote_state()
         elif lproc is not None:
             _signal_group(lproc, signal.SIGTERM)
-        leftover = _format_output(pending + _drain_queue())
+        leftover = _truncate(_format_output(pending + _drain_queue()))
         return (
             f"Error communicating with PDB: {e}\nFinal output:\n{leftover}"
             + _session_ended_notice()
         )
 
     at_prompt = saw_prompt
-    raw = "\n".join(pending + lines)
-    _sync_breakpoints(raw)
+    if pending:
+        _sync_breakpoints("\n".join(pending), pending_breakpoint_command)
+    _sync_breakpoints("\n".join(lines), command)
+    pending_breakpoint_command = ""
+    if not saw_prompt and _command_word(command) in {"b", "break", "tbreak", "condition"}:
+        pending_breakpoint_command = command
 
     output = _format_output(lines)
     pending_text = _format_output(pending).strip()
@@ -624,8 +685,10 @@ def parse_arguments(args_str: str) -> list[str]:
 
 
 def _resolve_file(file_path: str) -> str | None:
+    if not file_path:
+        return None
     cwd = os.getcwd()
-    candidates = [file_path, os.path.join(cwd, file_path)]
+    candidates = [file_path]
     candidates += [os.path.join(cwd, d, file_path) for d in ("src", "tests", "lib")]
     for path in candidates:
         if os.path.exists(path):
@@ -641,13 +704,12 @@ def _build_command(
     env["PYTHONUNBUFFERED"] = "1"  # see program output as it happens
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("PYTHONHOME", None)
-    pytest_flags = ["--pdb", "-s", "--pdbcls=pdb:Pdb"]
+    module = ["pytest", "--pdb", "-s", "--pdbcls=pdb:Pdb"] if use_pytest else ["pdb"]
 
     if shutil.which("uv") and os.path.exists(os.path.join(project_root, "pyproject.toml")):
         log.info("Using uv run in %s", project_root)
         env.pop("VIRTUAL_ENV", None)  # would point at mcp-pdb's own env
-        tool = ["pytest", *pytest_flags] if use_pytest else ["python", "-m", "pdb"]
-        return ["uv", "run", "--", *tool, target, *parsed_args], env
+        return ["uv", "run", "--", "python", "-m", *module, target, *parsed_args], env
 
     venv_python, venv_bin = find_venv_details(project_root)
     if venv_python and venv_bin:
@@ -663,18 +725,7 @@ def _build_command(
             return "Error: Could not find a Python interpreter in PATH."
         python_exe = found
 
-    if not use_pytest:
-        return [python_exe, "-m", "pdb", target, *parsed_args], env
-    probe = subprocess.run(
-        [python_exe, "-m", "pytest", "--version"],
-        capture_output=True,
-        cwd=project_root,
-        env=env,
-        check=False,
-    )
-    if probe.returncode != 0:
-        return f"Error: pytest is not installed for {python_exe}. Cannot run with use_pytest=True."
-    return [python_exe, "-m", "pytest", *pytest_flags, target, *parsed_args], env
+    return [python_exe, "-m", *module, target, *parsed_args], env
 
 
 def _restore_breakpoints() -> str:
@@ -727,12 +778,12 @@ def start_debug(
               prompts stripped.  Persists across restart_debug.
     """
     global pdb_process, pdb_running, at_prompt, current_file, current_project_root
-    global output_thread, current_args, current_use_pytest, stream_eof
+    global output_thread, current_args, current_use_pytest, stream_eof, pdb_output_queue
 
     if pdb_running and _session_alive():
         where = f"{remote_host}:{remote_port}" if remote_mode else current_file
         return f"Debugging session already running for {where}. Use restart_debug or end_debug first."
-    if remote_mode:
+    if pdb_process is not None or remote_socket is not None:
         end_debug()
     pdb_running = False
     _set_caveman(caveman_mode)
@@ -760,7 +811,7 @@ def start_debug(
     cmd_str = " ".join(map(shlex.quote, cmd))
     log.info("Executing: %s (cwd=%s)", cmd_str, project_root)
 
-    _drain_queue()
+    pdb_output_queue = queue.Queue()
     stream_eof = threading.Event()
     try:
         # Own process group: `uv run` spawns python as a grandchild, and
@@ -800,7 +851,9 @@ def start_debug(
             rest = _format_output(_drain_queue())
             pdb_running = False
             hint = ""
-            if use_pytest:
+            if use_pytest and "No module named pytest" in initial_output:
+                hint = "\npytest is not installed in the target Python environment."
+            elif use_pytest:
                 hint = "\n(Under pytest --pdb, pdb only opens on a failure or error; if every test passed there is nothing to debug.)"
             return (
                 f"Error: PDB process exited before reaching a prompt (code {proc.returncode}).\n"
@@ -844,27 +897,32 @@ def connect_remote_debug(
                  0 for a single attempt).
         caveman_mode: Compact output mode; see start_debug.
     """
-    global pdb_running, remote_socket, remote_mode, remote_host, remote_port
-    global output_thread, stream_eof, at_prompt
+    global pdb_running, remote_socket, remote_mode, remote_host, remote_port, current_file
+    global output_thread, stream_eof, at_prompt, pdb_output_queue
 
+    if not 1 <= port <= 65535:
+        return "Error: port must be between 1 and 65535."
     if pdb_running and _session_alive():
         if remote_mode:
             return f"Already connected to remote PDB at {remote_host}:{remote_port}. Use end_debug first."
         return f"Local debugging session already running for {current_file}. Use end_debug first."
-    if pdb_process is not None:
+    if pdb_process is not None or remote_socket is not None:
         end_debug()
     pdb_running = False
     _set_caveman(caveman_mode)
-    _drain_queue()
+    pdb_output_queue = queue.Queue()
 
     deadline = time.monotonic() + max(timeout, 0)
     last_error: OSError | None = None
     sock = None
     log.info("Connecting to remote PDB at %s:%s (timeout=%ss)", host, port, timeout)
     while True:
+        remaining = deadline - time.monotonic()
+        if last_error is not None and remaining <= 0:
+            break
         try:
-            sock = socket_module.create_connection((host, port), timeout=5.0)
-            sock.settimeout(None)
+            attempt = min(5.0, remaining) if timeout > 0 else 5.0
+            sock = socket_module.create_connection((host, port), timeout=attempt)
             break
         except OSError as e:
             last_error = e
@@ -881,6 +939,7 @@ def connect_remote_debug(
         target=read_socket_output, args=(sock, pdb_output_queue, stream_eof), daemon=True
     )
     try:
+        sock.settimeout(None)
         t.start()
         # Best effort: a RemotePdb.set_trace() target is already at a prompt.
         lines, saw_prompt = _collect_output(0.3)
@@ -888,7 +947,13 @@ def connect_remote_debug(
         _close_socket(sock)
         return f"Error setting up remote connection: {e}\n{traceback.format_exc()}"
 
+    if stream_eof.is_set():
+        _close_socket(sock)
+        output = _format_output(lines + _drain_queue())
+        return f"Remote PDB at {host}:{port} closed during connection.\n{_truncate(output)}"
+
     # Commit state; pdb_running last so no tool sees a half-built session.
+    current_file = None
     remote_socket = sock
     remote_mode = True
     remote_host = host
@@ -898,8 +963,10 @@ def connect_remote_debug(
     pdb_running = True
 
     initial_output = _format_output(lines)
+    if saw_prompt and not initial_output.strip():
+        return f"Connected to remote PDB at {host}:{port}"
     if initial_output.strip():
-        return f"Connected to remote PDB at {host}:{port}\n\nInitial output:\n{initial_output}"
+        return f"Connected to remote PDB at {host}:{port}\n\nInitial output:\n{_truncate(initial_output)}"
     return (
         f"Connected to remote PDB at {host}:{port}\n\n"
         "(No prompt yet - the remote process has not reached a breakpoint. "
@@ -960,8 +1027,10 @@ def get_output(timeout: float = 10.0) -> str:
     global pdb_running, at_prompt
     if not pdb_running:
         return NO_SESSION_MSG
+    if at_prompt and pdb_output_queue.empty() and _session_alive():
+        return "[At (Pdb) prompt]"
     lines, saw_prompt = _collect_output(timeout)
-    _sync_breakpoints("\n".join(lines))
+    _sync_breakpoints("\n".join(lines), pending_breakpoint_command)
     if lines:
         at_prompt = saw_prompt
     output = _format_output(lines)
@@ -1030,8 +1099,6 @@ def set_breakpoint(file_path: str, line_number: int, condition: str = "") -> str
     match = _BP_SET_RE.search(response)
     if not match:
         return f"Failed to set breakpoint. PDB response:\n{response}"
-    if condition and not remote_mode:
-        breakpoints[os.path.abspath(match.group(2))][int(match.group(3))]["condition"] = condition
     return f"Breakpoint #{match.group(1)} set{' (if ' + condition + ')' if condition else ''}:\n{response}"
 
 
@@ -1119,7 +1186,7 @@ except Exception as e:
     print('Value: <repr() failed: %r>' % (e,))
 if r is not None:
     print('Value:', _cut(r))
-    if PRETTY:
+    if PRETTY and len(r) <= MAX:
         p = pprint.pformat(_v, width=100)
         if p != r:
             print('Pretty:')
@@ -1179,9 +1246,11 @@ def get_debug_status() -> str:
     global pdb_running
     if pdb_running and not _session_alive():
         pdb_running = False
-        return "Debugging session has ended " + (
+        output = _format_output(_drain_queue())
+        status = "Debugging session has ended " + (
             "(remote connection closed)." if remote_mode else "(process terminated)."
         )
+        return f"{_truncate(output)}\n{status}" if output else status
     if not pdb_running:
         return "No active debugging session."
 
@@ -1219,7 +1288,7 @@ def get_debug_status() -> str:
 @_tool(_ENDS_SESSION)
 def end_debug() -> str:
     """End the current debugging session (local process or remote connection)."""
-    global pdb_process, pdb_running, output_thread, at_prompt
+    global pdb_process, pdb_running, output_thread, at_prompt, pending_breakpoint_command
 
     if not pdb_running and pdb_process is None and remote_socket is None:
         return "No active debugging session to end."
@@ -1229,7 +1298,6 @@ def end_debug() -> str:
         if remote_socket is not None:
             with contextlib.suppress(OSError):
                 remote_socket.sendall(b"q\n")  # politely ask pdb to quit
-                time.sleep(0.2)
             _close_socket(remote_socket)
         _clear_remote_state()
     elif pdb_process is not None:
@@ -1259,6 +1327,7 @@ def end_debug() -> str:
             _signal_group(proc, signal.SIGKILL)
 
     pdb_process = None
+    pending_breakpoint_command = ""
     pdb_running = False
     at_prompt = False
     _set_caveman(False)  # don't leak into a later session started without it

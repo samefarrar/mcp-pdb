@@ -75,6 +75,10 @@ Set `MCP_PDB_LOG_LEVEL=DEBUG` for verbose server logs (written to stderr).
 
 ## Remote Debugging
 
+Anyone who can connect to the debugger can run Python code. These sockets
+have no authentication or encryption. Keep the listener on `127.0.0.1` and
+use an SSH tunnel to debug another machine.
+
 Connect to a Python process that exposes PDB over a TCP socket.  All existing
 tools (`send_pdb_command`, `set_breakpoint`, `examine_variable`, etc.) work
 identically once connected.
@@ -115,8 +119,9 @@ terminal so you can follow along.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `REMOTE_PDB_HOST` | `127.0.0.1` | Interface to listen on (`0.0.0.0` for remote machines) |
+| `REMOTE_PDB_HOST` | `127.0.0.1` | Interface to listen on |
 | `REMOTE_PDB_PORT` | `4444` | TCP port |
+| `REMOTE_PDB_ACCEPT_TIMEOUT` | `600` | Seconds `rpdb` waits for a client. Set to 0 to wait indefinitely. |
 
 **In-source one-liner** (correct frame, all locals visible):
 
@@ -133,10 +138,9 @@ The process blocks here until the MCP agent (or any TCP client) connects.
 PYTHONBREAKPOINT=mcp_pdb.rpdb.set_trace python script.py
 ```
 
-**Python ≥ 3.11 with `--pdbcls`** (remote only, no local terminal):
+**pytest with `--pdbcls`** (remote only, no local terminal):
 
 ```bash
-python -m pdb --pdbcls=mcp_pdb.rpdb:Debugger script.py
 pytest --pdb --pdbcls=mcp_pdb.rpdb:Debugger
 ```
 
@@ -148,27 +152,27 @@ If you need to attach to an already-running process without using `rpdb`:
 
 ```python
 from remote_pdb import RemotePdb
-RemotePdb("0.0.0.0", 4444).set_trace()
+RemotePdb("127.0.0.1", 4444).set_trace()
 ```
 
 **Option B – stdlib only**
 
 ```python
-import io, socket, pdb
+import socket, pdb
 
 srv = socket.socket()
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("0.0.0.0", 4444))
+srv.bind(("127.0.0.1", 4444))
 srv.listen(1)
 conn, _ = srv.accept()   # blocks until MCP connects
-f = conn.makefile("rwb", buffering=0)
-pdb.Pdb(stdin=io.TextIOWrapper(f), stdout=io.TextIOWrapper(f)).set_trace()
+f = conn.makefile("rw", encoding="utf-8", buffering=1)
+pdb.Pdb(stdin=f, stdout=f).set_trace()
 ```
 
 **Connect from Claude / the LLM:**
 
 ```
-connect_remote_debug(host="192.168.1.10", port=4444)
+connect_remote_debug(host="127.0.0.1", port=4444)
 ```
 
 `timeout` (default 30 s) controls how long to retry on `ConnectionRefused`—

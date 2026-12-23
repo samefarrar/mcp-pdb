@@ -18,8 +18,7 @@ Usage modes:
   3. PYTHONBREAKPOINT (zero code changes if code calls breakpoint()):
        PYTHONBREAKPOINT=mcp_pdb.rpdb.set_trace python script.py
 
-  4. --pdbcls on Python >= 3.11 (remote-only, no local terminal):
-       python -m pdb --pdbcls=mcp_pdb.rpdb:Debugger script.py
+  4. pytest --pdbcls (remote only, no local terminal):
        pytest --pdb --pdbcls=mcp_pdb.rpdb:Debugger
 
 Env vars:
@@ -56,7 +55,7 @@ def set_trace(host: str = _HOST, port: int = _PORT) -> None:
     _RemotePdb(host, port).set_trace(frame=sys._getframe().f_back)
 
 
-# --- mode 4  (Python >= 3.11 --pdbcls, remote-only) ------------------------
+# --- mode 4  (pytest --pdbcls, remote-only) ------------------------
 
 class Debugger(_RemotePdb):
     """Absorbs pdb.Pdb __init__ kwargs; uses REMOTE_PDB_HOST/PORT."""
@@ -125,13 +124,6 @@ class _SelectStdin:
         # __main__.__dict__ when this module happens to be __main__.
         self._select = select
         self._sys = sys
-        # Drain any bytes buffered in stdin before the debugger starts
-        # (e.g. Delete / arrow-key escape sequences left over from the shell).
-        try:
-            if select.select([local], [], [], 0)[0]:
-                os.read(local.fileno(), 4096)
-        except Exception:
-            pass
 
     def readline(self) -> str:
         _sel = self._select
@@ -144,6 +136,8 @@ class _SelectStdin:
                 # SIGINT (PEP 475), making Ctrl+C impossible to deliver.
                 ready, _, _ = _sel.select(self._fds, [], [], 0.5)
             except (ValueError, OSError):
+                if self._local not in self._fds:
+                    return ""
                 # stdin not selectable (e.g. redirected); drop it
                 self._fds = [f for f in self._fds if f is not self._local]
                 continue
@@ -153,7 +147,11 @@ class _SelectStdin:
 
             # Prefer local stdin if both are ready
             src = self._local if self._local in ready else ready[0]
-            line = src.readline()
+            try:
+                line = src.readline()
+            except (OSError, ValueError):
+                self._fds.remove(src)
+                continue
             if line:
                 if src is self._remote:
                     # Echo remote commands to local terminal
@@ -162,13 +160,10 @@ class _SelectStdin:
                     out.flush()
                 return line
 
-            # EOF on this source.
-            # If local stdin closed (Ctrl+D), propagate EOF to PDB immediately
-            # rather than continuing to wait on the remote socket.
-            if src is self._local:
-                self._fds = []
-            else:
-                self._fds = [f for f in self._fds if f is not src]
+            # Ctrl+D at the terminal quits. A closed pipe leaves remote control available.
+            if src is self._local and src.isatty():
+                return ""
+            self._fds.remove(src)
 
         return ""
 
@@ -231,7 +226,7 @@ class DualPdb(_pdb.Pdb):
             srv.close()
         print(f"rpdb: mcp connected from {addr}", file=sys.__stderr__, flush=True)
 
-        self._sock_file: IO[str] = self._conn.makefile("r")
+        self._sock_file: IO[str] = self._conn.makefile("r", encoding="utf-8")
 
         # sys.__stdin__ / sys.__stdout__ can be None if streams were replaced;
         # fall back to the live sys.stdin / sys.stdout in that case.

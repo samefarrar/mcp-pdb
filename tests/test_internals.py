@@ -175,3 +175,68 @@ def test_module_never_prints():
         if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "print"
     ]
     assert prints == []
+
+
+def test_slow_split_prompt_and_unicode():
+    chunks = [b"caf\xc3", b"\xa9\n(P", b"db) "]
+    assert _pump(chunks, more_pending=lambda: False) == ["café", "(Pdb) "]
+
+
+def test_long_unbroken_line_keeps_both_ends_and_prompt():
+    lines = _pump([b"start", *([b"x" * 4096] * 80), b"end\n(Pdb) "])
+    original = "start" + "x" * (4096 * 80) + "end"
+    assert lines == [m._truncate(original), "(Pdb) "]
+    assert m._truncate("\n".join(lines)) == m._truncate(original + "\n(Pdb) ")
+
+
+def test_large_values_skip_second_formatting_pass(monkeypatch, capsys):
+    import pprint
+
+    monkeypatch.setattr(pprint, "pformat", lambda *a, **kw: pytest.fail("formatted twice"))
+    cmd = m._examine_command("list(range(10000))", pretty=True, attrs=False, max_chars=100)
+    exec(compile(cmd[1:], "<pdb>", "single"), {})
+    assert "truncated" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="select on pipes requires POSIX")
+def test_rpdb_reads_piped_commands_then_continues_remotely():
+    import socket
+
+    from mcp_pdb.rpdb import _SelectStdin
+
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(write_fd, "w") as writer:
+        writer.write("n\n")
+    peer, client = socket.socketpair()
+    with os.fdopen(read_fd) as local, peer, client, client.makefile("r") as remote:
+        peer.sendall(b"p x\n")
+        commands = _SelectStdin(local, remote)
+        assert commands.readline() == "n\n"
+        assert commands.readline() == "p x\n"
+        peer.close()
+        assert commands.readline() == ""
+
+
+def test_pytest_uses_target_interpreter_without_a_probe(monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("extra pytest startup"))
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    (tmp_path / "pyproject.toml").touch()
+    built = m._build_command(str(tmp_path), "test_x.py", True, [])
+    assert not isinstance(built, str)
+    assert built[0][:6] == ["uv", "run", "--", "python", "-m", "pytest"]
+    (tmp_path / "pyproject.toml").unlink()
+    built = m._build_command(str(tmp_path), "test_x.py", True, [])
+    assert not isinstance(built, str)
+    assert built[0][1:3] == ["-m", "pytest"]
+
+
+def test_conditional_breakpoints_in_chained_commands(tmp_path):
+    path = str(tmp_path / "app.py")
+    m._sync_breakpoints(
+        f"Breakpoint 1 at {path}:4\nBreakpoint 2 at {path}:8", "b 4, i == 1;;b 8, i == 2"
+    )
+    assert m.breakpoints[path][4]["condition"] == "i == 1"
+    assert m.breakpoints[path][8]["condition"] == "i == 2"

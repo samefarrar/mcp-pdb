@@ -325,3 +325,73 @@ def test_mcp_interrupt_reaches_an_in_flight_continue(stdio_client, tmp_path):
     assert time.monotonic() - started < 5, "continue should end at the interrupt, not its timeout"
     c.call(4, "end_debug")
     c.wait(4)
+
+
+def test_raw_breakpoint_conditions_survive_restart(session, project):
+    session.start_debug(str(project / "app.py"), caveman_mode=True)
+    session.send_pdb_command("b helper.py:2, v in (3, 4)", timeout=0)
+    assert "Breakpoint 1" in session.get_output()
+    session.send_pdb_command("break app.py:6, i == 0")
+    session.send_pdb_command("condition 2 i == 4")
+    session.restart_debug()
+    assert _location(session.send_pdb_command("c")) == "helper.py(2)"
+    assert session.send_pdb_command("p v").strip().endswith("3")
+
+
+def test_wait_when_already_at_prompt_returns_immediately(session, project):
+    session.start_debug(str(project / "app.py"))
+    start = time.monotonic()
+    assert "[At (Pdb) prompt]" in session.get_output(timeout=2)
+    assert time.monotonic() - start < 1
+
+
+def test_status_returns_final_output_after_timeout(session, project):
+    session.start_debug(str(project / "app.py"))
+    session.send_pdb_command("!print('last message'); __import__('os')._exit(0)", timeout=0)
+    assert session.stream_eof.wait(3)
+    session.pdb_process.wait(timeout=3)
+    assert "last message" in session.get_debug_status()
+    assert not session.pdb_running
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [(b"(Pdb) \r\n42\n(Pdb) ", "42"), (b"(Pdb) 42\n(Pdb) ", "42"), (b"(Pdb) (Pdb) ", "")],
+)
+def test_remote_queued_command_and_disconnect(session, monkeypatch, response, expected):
+    import socket
+
+    peer, client = socket.socketpair()
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: client)
+    with peer:
+        peer.settimeout(3)
+        assert "No prompt yet" in session.connect_remote_debug(timeout=0, caveman_mode=True)
+
+        def respond():
+            with peer.makefile("rb") as commands:
+                if commands.readline() == b"p x\n":
+                    peer.sendall(response)
+
+        responder = threading.Thread(target=respond, daemon=True)
+        responder.start()
+        assert session.send_pdb_command("p x", timeout=2).strip() == f"Command output:\n{expected}".strip()
+        responder.join(timeout=3)
+        assert session.end_debug() == "Debugging session ended."
+        assert peer.recv(16) == b"q\n"
+        assert peer.recv(16) == b""
+        assert not session.remote_mode
+        assert session.remote_socket is None
+
+
+def test_remote_closed_during_connect(session, monkeypatch):
+    import socket
+
+    peer, client = socket.socketpair()
+    peer.sendall(b"server stopped\n")
+    peer.close()
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: client)
+    result = session.connect_remote_debug(timeout=0)
+    assert "closed" in result
+    assert "server stopped" in result
+    assert not session.pdb_running
+    assert client.fileno() == -1

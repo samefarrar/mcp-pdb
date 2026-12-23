@@ -5,7 +5,6 @@ import queue
 import socket
 import sys
 import threading
-import time
 from unittest import mock
 
 import pytest
@@ -314,27 +313,12 @@ class TestParseArguments:
 # Remote PDB helpers
 # ---------------------------------------------------------------------------
 
-def _make_socket_pair() -> tuple[socket.socket, socket.socket]:
-    """Return a connected (server_conn, client) socket pair for testing."""
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(1)
-    port = srv.getsockname()[1]
-
-    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    client.connect(("127.0.0.1", port))
-
-    server_conn, _ = srv.accept()
-    srv.close()
-    return server_conn, client
-
-
 class TestReadSocketOutput:
     """Tests for the read_socket_output helper (recv-based, raw socket)."""
 
     def test_reads_lines_into_queue(self):
         """Should decode newline-terminated lines and put them in the queue."""
-        server_conn, client = _make_socket_pair()
+        server_conn, client = socket.socketpair()
         out_q = queue.Queue()
 
         t = threading.Thread(
@@ -350,6 +334,7 @@ class TestReadSocketOutput:
         server_conn.close()
 
         t.join(timeout=2.0)
+        client.close()
         collected = []
         while not out_q.empty():
             collected.append(out_q.get_nowait())
@@ -360,8 +345,8 @@ class TestReadSocketOutput:
         assert any(line.startswith("(Pdb)") for line in collected), collected
 
     def test_emits_prompt_without_newline(self):
-        """(Pdb) prompt (no trailing \\n) should be emitted via select timeout."""
-        server_conn, client = _make_socket_pair()
+        """(Pdb) prompt (no trailing \\n) must arrive before EOF."""
+        server_conn, client = socket.socketpair()
         out_q = queue.Queue()
 
         t = threading.Thread(
@@ -375,19 +360,18 @@ class TestReadSocketOutput:
         server_conn.sendall(b"-> x = 1\n")
         # Send prompt WITHOUT trailing newline — the critical case
         server_conn.sendall(b"(Pdb) ")
-        time.sleep(0.15)  # longer than the 50 ms select timeout in the reader
-        server_conn.close()
-
-        t.join(timeout=2.0)
-        collected = []
-        while not out_q.empty():
-            collected.append(out_q.get_nowait())
-
-        assert any("(Pdb)" in line for line in collected), collected
+        try:
+            assert out_q.get(timeout=2).startswith(">")
+            assert out_q.get(timeout=2).startswith("->")
+            assert out_q.get(timeout=2) == "(Pdb) "
+        finally:
+            server_conn.close()
+            t.join(timeout=2.0)
+            client.close()
 
     def test_handles_unicode_in_output(self):
         """Should handle non-ASCII characters with 'replace' error mode."""
-        server_conn, client = _make_socket_pair()
+        server_conn, client = socket.socketpair()
         out_q = queue.Queue()
 
         t = threading.Thread(
@@ -402,6 +386,7 @@ class TestReadSocketOutput:
         server_conn.close()
 
         t.join(timeout=2.0)
+        client.close()
         collected = []
         while not out_q.empty():
             collected.append(out_q.get_nowait())
@@ -411,7 +396,7 @@ class TestReadSocketOutput:
 
     def test_stops_on_eof(self):
         """Thread should exit cleanly when the socket is closed."""
-        server_conn, client = _make_socket_pair()
+        server_conn, client = socket.socketpair()
         out_q = queue.Queue()
 
         t = threading.Thread(
@@ -423,11 +408,12 @@ class TestReadSocketOutput:
 
         server_conn.close()
         t.join(timeout=2.0)
+        client.close()
         assert not t.is_alive(), "Reader thread should have exited on EOF"
 
     def test_rstrips_trailing_cr(self):
         """Lines sent with \\r\\n endings should have the \\r stripped."""
-        server_conn, client = _make_socket_pair()
+        server_conn, client = socket.socketpair()
         out_q = queue.Queue()
 
         t = threading.Thread(
@@ -441,6 +427,7 @@ class TestReadSocketOutput:
         server_conn.close()
 
         t.join(timeout=2.0)
+        client.close()
         collected = []
         while not out_q.empty():
             collected.append(out_q.get_nowait())
