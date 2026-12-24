@@ -78,7 +78,9 @@ Use `examine_variable` to inspect an object in more detail.
 `run_until` sets a temporary breakpoint. Choose a line where the names in
 the condition already exist. With `replay=True` it ends the local session and
 reruns the test or script, including its side effects. Otherwise it continues
-the paused process. Other breakpoints or exceptions can stop execution first.
+the paused process. An earlier stop cancels the temporary breakpoint.
+Pytest replay can stop inside the test body and the functions it calls.
+For fixture setup or teardown failures, inspect the original paused frame.
 If a wait times out, use `get_output()` for PDB or `dap_command("wait")`
 for debugpy. Use the absolute worker path for debugpy.
 

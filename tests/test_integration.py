@@ -635,3 +635,32 @@ def test_dap_temporary_breakpoint_cleared_after_wait(session, monkeypatch):
             assert "loop" in session.dap_command("wait")
             assert request.call_args_list[4].kwargs["breakpoints"] == []
             assert debugger.temporary_source is None
+
+
+@pytest.mark.parametrize("timeout", [0, 5])
+def test_earlier_breakpoint_cancels_run_until(session, project, timeout):
+    session.start_debug(str(project / "app.py"), caveman_mode=True)
+    session.set_breakpoint("app.py", 6, "i == 1")
+    session.run_until("app.py", 6, "i == 2", timeout=timeout)
+    if timeout == 0:
+        session.get_output()
+    assert session.send_pdb_command("p i").strip().endswith("1")
+    session.run_until("app.py", 6, "i == 4")
+    assert session.send_pdb_command("p i").strip().endswith("4")
+
+
+def test_fixture_failure_stays_paused_on_replay(session, project):
+    test = project / "test_fixture.py"
+    test.write_text(
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def data():\n"
+        "    locals = 42\n"
+        "    raise ValueError('fixture setup')\n"
+        "def test_x(data):\n"
+        "    pass\n"
+    )
+    summary = session.debug_failure(str(test))
+    assert "Locals:\nlocals = 42" in summary
+    assert "before test entry" in session.run_until(test.name, 5, "True", replay=True)
+    assert session.send_pdb_command("p locals").strip().endswith("42")

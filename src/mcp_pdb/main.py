@@ -162,6 +162,7 @@ current_file: str | None = None  # absolute file path including any pytest selec
 current_project_root: str | None = None
 current_args = ""
 pending_breakpoint_command = ""
+run_until_bp: str | None = None
 current_use_pytest = False
 output_thread: threading.Thread | None = None
 caveman_mode = False  # compact output when True
@@ -409,7 +410,8 @@ def _clear_remote_state() -> None:
     Invariant: if ``remote_socket is None`` then ``remote_mode is False``
     and host/port are empty - there is no valid intermediate state.
     """
-    global remote_socket, remote_mode, remote_host, remote_port, queued_prompts
+    global remote_socket, remote_mode, remote_host, remote_port, queued_prompts, run_until_bp
+    run_until_bp = None
     queued_prompts = 0
     remote_socket = None
     remote_mode = False
@@ -519,6 +521,16 @@ def _session_ended_notice() -> str:
     return "\n\n*** The debugging session has ended. ***"
 
 
+def _finish_run_until(output: str) -> None:
+    global run_until_bp
+    if run_until_bp is None:
+        return
+    number, run_until_bp = run_until_bp, None
+    # PDB deletes a tbreak on hit, but another breakpoint can stop us first.
+    if not any(num == number for num, _, _ in _BP_DEL_RE.findall(output)):
+        send_to_pdb(f"cl {number}")
+
+
 def send_to_pdb(command: str, timeout: float | None = None) -> str:
     """Send a command to pdb (local or remote) and return its response.
 
@@ -601,7 +613,9 @@ def send_to_pdb(command: str, timeout: float | None = None) -> str:
         pdb_running = False
         return _truncate(output) + _session_ended_notice()
 
-    if not saw_prompt:
+    if saw_prompt:
+        _finish_run_until(output)
+    else:
         output += (
             f"\n\n[No (Pdb) prompt after {timeout:g}s - the program is still "
             "running. Call get_output to wait for more output, or interrupt "
@@ -836,7 +850,9 @@ def debug_failure(file_path: str) -> str:
     source = send_to_pdb("l .")
     if not at_prompt:
         return _truncate(f"{summary}\n{source}")
-    values = send_to_pdb(f"!exec({_LOCALS!r}, {{'values': locals()}})")
+    values = send_to_pdb(
+        f"!__import__('builtins').exec({_LOCALS!r}, {{'values': __import__('builtins').locals()}})"
+    )
     return _truncate(f"{_truncate(summary, 6000)}\n{_truncate(source, 3000)}\n{values}")
 
 
@@ -971,7 +987,7 @@ def _start_debug(
         )
 
     restored = _finish_startup() if saw_prompt else ""
-    if replay and saw_prompt:
+    if replay and saw_prompt and "PDB post_mortem" not in initial_output:
         restored += '\nUse send_pdb_command("c") to continue to the next breakpoint or test.'
     return _truncate(
         f"Debugging session started for {target} (in {project_root})\n\n"
@@ -1241,6 +1257,8 @@ def get_output(timeout: float = 10.0) -> str:
         output += "\n" + _format_output(_drain_queue())
         pdb_running = False
         return _truncate(output) + _session_ended_notice()
+    if saw_prompt:
+        _finish_run_until(output)
     if saw_prompt and startup_pending:
         output += "\n" + _finish_startup()
     if at_prompt:
@@ -1286,9 +1304,11 @@ def run_until(
 
     Use a single Python condition evaluated before the line, e.g. "i == 99".
     replay=True ends and reruns the current local script or pytest case (including
-    side effects). Use an absolute worker path for debugpy. After timeout use
+    side effects). Pytest replay traces the test body and its calls only.
+    Inspect fixture failures directly. Use absolute worker paths for debugpy. After timeout use
     get_output for PDB or dap_command("wait") for debugpy.
     """
+    global run_until_bp
     condition = condition.strip()
     if not file_path or line_number < 1 or not 0 <= timeout <= 300:
         return "Provide a file, positive line number and timeout from 0 to 300 seconds."
@@ -1327,9 +1347,13 @@ def run_until(
         )
         if not at_prompt:
             return f"Temporary breakpoint not installed. {result}"
+        if current_use_pytest and "PDB post_mortem" in result:
+            return f"Replay failed before test entry. Inspect the paused failure.\n{result}"
     response = send_to_pdb(f"tbreak {file_path}:{line_number}, {condition}")
-    if not at_prompt or not _BP_SET_RE.search(response):
+    match = _BP_SET_RE.search(response)
+    if not at_prompt or not match:
         return f"Did not continue. PDB response:\n{response}"
+    run_until_bp = match[1]
     return send_pdb_command("c", timeout)
 
 
@@ -1564,6 +1588,8 @@ def end_debug() -> str:
         return "Detached from debugpy."
     global pdb_process, pdb_running, output_thread, at_prompt, pending_breakpoint_command, startup_pending
 
+    global run_until_bp
+    run_until_bp = None
     if not pdb_running and pdb_process is None and remote_socket is None:
         return "No active debugging session to end."
 

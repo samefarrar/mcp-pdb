@@ -139,3 +139,11 @@ def test_no_token_forwarding(conn, monkeypatch, address, status):
         paused_workers(address)
     conn.request.assert_called_once()
     assert conn.request.call_args.kwargs["headers"] == {}
+
+
+def test_task_metadata_failure_keeps_worker_ids_usable(conn):
+    conn.getresponse.side_effect = [response(WORKER), reply(status=503)]
+    workers = paused_workers()
+    assert resolve_worker(workers, "abc").port == 5678
+    with pytest.raises(ValueError, match="No paused"):
+        resolve_worker(workers, "square")

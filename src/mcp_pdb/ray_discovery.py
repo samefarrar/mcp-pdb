@@ -133,7 +133,11 @@ def paused_workers(address: str = DEFAULT_ADDRESS) -> list[PausedWorker]:
         return []
 
     names: dict[str, set[str]] = defaultdict(set)
-    for task in _state(address, "tasks", "state", "=", "RUNNING"):
+    try:
+        tasks = _state(address, "tasks", "state", "=", "RUNNING")
+    except ValueError:
+        tasks = []  # Incomplete names are ambiguous, but full worker IDs still work.
+    for task in tasks:
         worker_id, name = task.get("worker_id"), task.get("name")
         if (
             task.get("state") == "RUNNING"
@@ -150,7 +154,9 @@ def paused_workers(address: str = DEFAULT_ADDRESS) -> list[PausedWorker]:
 
 def resolve_worker(workers: list[PausedWorker], target: str) -> PausedWorker:
     """Resolve one exact task name or full worker ID, never an arbitrary first match."""
-    matches = [w for w in workers if target == w.worker_id or target in w.task_names]
+    matches = [w for w in workers if target == w.worker_id]
+    if not matches:
+        matches = [w for w in workers if target in w.task_names]
     if not matches:
         raise ValueError(
             f"No paused Ray worker matches {target!r}. Check the task name or worker ID."
