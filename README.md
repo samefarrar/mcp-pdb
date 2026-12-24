@@ -19,7 +19,7 @@ This tool executes Python code through the debugger. Use in trusted environments
 
 ### Codex or Claude Code with a local checkout
 
-To use exact pytest IDs or debugpy before the next release, choose the
+To use these tools before the next release, choose the
 command for your client. Replace the example path with the absolute path
 to this checkout. [uv](https://docs.astral.sh/uv/) runs the server from
 that project and keeps the client’s working directory.
@@ -64,16 +64,27 @@ and parameter label. Use an absolute file path if the server started outside
 the project. These are MCP tool calls.
 
 ```python
-start_debug("tests/test_cart.py::TestCart::test_price[two]", caveman_mode=True)
-send_pdb_command("p total")            # See the result at the failing assertion.
-set_breakpoint("src/cart.py", 12)      # Stop inside the calculation on the next run.
-restart_debug()                       # Pause at test entry and restore breakpoints.
-send_pdb_command("c")                 # Continue to the breakpoint.
-send_pdb_command("p (unit, qty)")     # Inspect inputs in the same frame.
+debug_failure("tests/test_cart.py::TestCart::test_price[two]")
+run_until("src/cart.py", 12, condition="qty == 2", replay=True)
+send_pdb_command("p (unit, qty)")     # Inspect inputs before line 12 runs.
 end_debug()
 ```
 
-A restart runs the test again, including its side effects. With saved
+`debug_failure` shows pytest's short traceback, surrounding source and up
+to 24 locals from the paused frame. It previews simple values and summarizes
+containers by size. Source, traceback and values can contain sensitive data.
+Use `examine_variable` to inspect an object in more detail.
+
+`run_until` sets a temporary breakpoint. Choose a line where the names in
+the condition already exist. With `replay=True` it ends the local session and
+reruns the test or script, including its side effects. Otherwise it continues
+the paused process. An earlier stop cancels the temporary breakpoint.
+Pytest replay can stop inside the test body and the functions it calls.
+For fixture setup or teardown failures, inspect the original paused frame.
+If a wait times out, use `get_output()` for PDB or `dap_command("wait")`
+for debugpy. Use the absolute worker path for debugpy.
+
+For a persistent breakpoint use `set_breakpoint`, then `restart_debug`. With saved
 breakpoints, pytest pauses at the start of each selected test body, after
 fixture setup. Clear the breakpoints to go back to stopping only on failure.
 Use `args="--trace"` to step from test entry on the first run.
@@ -82,6 +93,10 @@ Use `args="--trace"` to step from test entry on the first run.
 
 | Tool | Description |
 |------|-------------|
+| `debug_failure(file_path)` | Run pytest and inspect its first failure in one call |
+| `run_until(file_path, line_number, condition, replay, timeout)` | Continue to a conditional stop in PDB or debugpy |
+| `list_ray_workers()` | Find workers waiting for a debugger |
+| `connect_ray(target, timeout)` | Attach by exact task name or full worker ID |
 | `start_debug(file_path, use_pytest, args, caveman_mode)` | Debug a Python file or a pytest ID such as `tests/test_x.py::test_a` |
 | `connect_dap(port, host, timeout)` | Attach to debugpy on a paused Ray worker or another Python process |
 | `dap_command(action, expression, frame_id, timeout)` | Inspect a debugpy stack, evaluate expressions, step or continue |
@@ -212,16 +227,27 @@ def square(x):
 ray.get(square.remote(-4))
 ```
 
-Find `Ray debugger is listening on` in the worker log. Use that worker's
-address and port (or the forwarded port) in these MCP calls. Leave other
-debugger clients disconnected.
+Leave other debugger clients disconnected. With the Ray dashboard running,
+an agent can find the worker and attach by name.
 
 ```python
-connect_dap(port=58263, host="127.0.0.1")  # Replace with the worker endpoint.
+list_ray_workers()
+connect_ray("square")
 dap_command("locals")                     # x = -4
 dap_command("evaluate", expression="x < 0")
 end_debug()                               # Detach and let Ray report the failure.
 ```
+
+If multiple workers match or the name hasn't appeared yet, pass the full
+worker ID from `list_ray_workers()`. A worker can run several tasks at once.
+Check the returned stack before stepping.
+
+Discovery uses `http://127.0.0.1:8265` by default. Set `MCP_PDB_RAY_DASHBOARD`
+in the MCP server environment to use a different trusted dashboard.
+Only local dashboards can request the Ray token from the environment or
+token file. When the dashboard is unavailable or the worker needs a tunnel,
+use `connect_dap(port=58263)` with the actual local or forwarded port from
+the worker's `Ray debugger is listening on` message.
 
 At a live breakpoint use `next`, `stepIn`, `stepOut` or `continue` as the
 action. If the worker keeps running, use `dap_command("wait")` for its next

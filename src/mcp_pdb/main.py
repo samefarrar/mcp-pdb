@@ -39,6 +39,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from mcp_pdb.dap import Action, DapSession, RequestError, ResponseTimeout
+from mcp_pdb.ray_discovery import DEFAULT_ADDRESS, paused_workers, resolve_worker
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -55,12 +56,12 @@ except PackageNotFoundError:  # running from a source tree without metadata
 
 _INSTRUCTIONS = """\
 Use pdb to inspect a live Python frame across calls.
-For a failing pytest case, pass its exact ID to start_debug("tests/test_cart.py::test_total",
-caveman_mode=True). Inspect with send_pdb_command("p total") or examine_variable.
-To replay before the failure, set_breakpoint, restart_debug, then send_pdb_command("c").
+For a failing pytest case, use debug_failure("tests/test_cart.py::test_total") for
+the traceback, source and compact locals. Inspect with send_pdb_command("p total").
+To replay up to a condition use run_until("cart.py", 12, "qty > 1", replay=True).
 For a script, start_debug pauses before the first line. If still running, use get_output
-or interrupt. For a Ray worker waiting for debugpy, use connect_dap with the worker
-port, then dap_command. Call end_debug when finished.
+or interrupt. For Ray use list_ray_workers, connect_ray by name or worker ID, then
+dap_command. Call end_debug when finished.
 """
 
 mcp = MCPServer("mcp-pdb", version=__version__, instructions=_INSTRUCTIONS)
@@ -161,6 +162,7 @@ current_file: str | None = None  # absolute file path including any pytest selec
 current_project_root: str | None = None
 current_args = ""
 pending_breakpoint_command = ""
+run_until_bp: str | None = None
 current_use_pytest = False
 output_thread: threading.Thread | None = None
 caveman_mode = False  # compact output when True
@@ -408,7 +410,8 @@ def _clear_remote_state() -> None:
     Invariant: if ``remote_socket is None`` then ``remote_mode is False``
     and host/port are empty - there is no valid intermediate state.
     """
-    global remote_socket, remote_mode, remote_host, remote_port, queued_prompts
+    global remote_socket, remote_mode, remote_host, remote_port, queued_prompts, run_until_bp
+    run_until_bp = None
     queued_prompts = 0
     remote_socket = None
     remote_mode = False
@@ -463,6 +466,8 @@ def _sync_breakpoints(output: str, command: str = "") -> None:
     """
     if remote_mode:
         return
+    if _command_word(command) == "tbreak" and ";;" not in command:
+        return  # Temporary stops must never become permanent on restart.
     commands = command.split(";;")
     if _command_word(command) == "condition":
         args = commands[0].split(maxsplit=2)
@@ -514,6 +519,16 @@ def _format_tracked_breakpoints() -> list[str]:
 
 def _session_ended_notice() -> str:
     return "\n\n*** The debugging session has ended. ***"
+
+
+def _finish_run_until(output: str) -> None:
+    global run_until_bp
+    if run_until_bp is None:
+        return
+    number, run_until_bp = run_until_bp, None
+    # PDB deletes a tbreak on hit, but another breakpoint can stop us first.
+    if not any(num == number for num, _, _ in _BP_DEL_RE.findall(output)):
+        send_to_pdb(f"cl {number}")
 
 
 def send_to_pdb(command: str, timeout: float | None = None) -> str:
@@ -598,7 +613,9 @@ def send_to_pdb(command: str, timeout: float | None = None) -> str:
         pdb_running = False
         return _truncate(output) + _session_ended_notice()
 
-    if not saw_prompt:
+    if saw_prompt:
+        _finish_run_until(output)
+    else:
         output += (
             f"\n\n[No (Pdb) prompt after {timeout:g}s - the program is still "
             "running. Call get_output to wait for more output, or interrupt "
@@ -781,6 +798,64 @@ def _finish_startup() -> str:
 # --- MCP tools --------------------------------------------------------------
 
 
+# Keep automatic inspection bounded, even for objects with expensive or unsafe repr.
+_LOCALS = """
+import sys
+exc = getattr(sys, 'last_exc', getattr(sys, 'last_value', None))
+if exc is not None:
+    print(type(exc).__name__)
+print('Locals:')
+shown = 0
+for name, value in values.items():
+    if not name.isidentifier() or name.startswith('__'):
+        continue
+    if shown == 24:
+        print('... more locals omitted')
+        break
+    shown += 1
+    t = type(value)
+    if any(key in name.lower() for key in ('secret', 'token', 'password', 'passwd', 'key', 'credential', 'auth')):
+        text = '<redacted>'
+    elif t is str or t is bytes:
+        text = repr(value[:120]) + ('...' if len(value) > 120 else '')
+    elif t is int and value.bit_length() > 512:
+        text = '<large int>'
+    elif t is int or t is float or t is bool or value is None:
+        text = repr(value)
+    elif t is list or t is tuple or t is dict or t is set:
+        text = f'<{t.__name__} len={len(value)}>'
+    else:
+        text = '<object>'
+    print(name, '=', text)
+"""
+
+
+@_tool(_SESSION)
+def debug_failure(file_path: str) -> str:
+    """Run a pytest file or exact test ID, show the failure, source and compact locals.
+
+    Leaves the debugger paused for follow-ups. Use only on trusted tests. Local
+    values and the traceback may contain private data.
+    """
+    if dap or (pdb_running and _session_alive()):
+        return "A debugger is already active. Use end_debug first."
+    result = start_debug(
+        file_path, use_pytest=True, args="--tb=short --color=no", caveman_mode=True
+    )
+    if not pdb_running or not at_prompt:
+        return result
+    # pytest's short traceback already contains the user stack without runner internals.
+    trace = re.search(r"^>+ traceback >+\n(.*?)^>+ entering PDB", result, re.M | re.S)
+    summary = trace[1].strip() if trace else result
+    source = send_to_pdb("l .")
+    if not at_prompt:
+        return _truncate(f"{summary}\n{source}")
+    values = send_to_pdb(
+        f"!__import__('builtins').exec({_LOCALS!r}, {{'values': __import__('builtins').locals()}})"
+    )
+    return _truncate(f"{_truncate(summary, 6000)}\n{_truncate(source, 3000)}\n{values}")
+
+
 @_tool(_SESSION)
 def start_debug(
     file_path: str, use_pytest: bool = False, args: str = "", caveman_mode: bool = False
@@ -799,7 +874,13 @@ def start_debug(
 
 
 def _start_debug(
-    file_path: str, use_pytest: bool, args: str, caveman_mode: bool, *, restarting: bool
+    file_path: str,
+    use_pytest: bool,
+    args: str,
+    caveman_mode: bool,
+    *,
+    restarting: bool,
+    trace: bool = False,
 ) -> str:
     global pdb_process, pdb_running, at_prompt, current_file, current_project_root, startup_pending
     global output_thread, current_args, current_use_pytest, stream_eof, pdb_output_queue
@@ -833,7 +914,7 @@ def _start_debug(
     current_args = args
     current_use_pytest = use_pytest
     target = _relpath_for_pdb(abs_file_path) + separator + selector
-    replay = restarting and use_pytest and bool(_project_breakpoints())
+    replay = restarting and use_pytest and (trace or bool(_project_breakpoints()))
     if replay and "--trace" not in parsed_args:
         # Post-mortem debugging starts too late to hit the restored breakpoints.
         parsed_args.insert(0, "--trace")
@@ -906,12 +987,50 @@ def _start_debug(
         )
 
     restored = _finish_startup() if saw_prompt else ""
-    if replay and saw_prompt:
+    if replay and saw_prompt and "PDB post_mortem" not in initial_output:
         restored += '\nUse send_pdb_command("c") to continue to the next breakpoint or test.'
     return _truncate(
         f"Debugging session started for {target} (in {project_root})\n\n"
         f"{initial_output}\n{restored}"
     ).rstrip()
+
+
+@_tool(_READ_ONLY)
+def list_ray_workers() -> str:
+    """List Ray workers waiting for debugpy and their running task names.
+
+    Uses MCP_PDB_RAY_DASHBOARD (default http://127.0.0.1:8265). Task names
+    can lag. For concurrent actors the worker can have multiple running tasks.
+    """
+    try:
+        workers = paused_workers(os.getenv("MCP_PDB_RAY_DASHBOARD", DEFAULT_ADDRESS))
+    except ValueError as exc:
+        return _truncate(f"Ray discovery failed: {exc}")
+    if not workers:
+        return "No Ray workers waiting for debugpy."
+    return _truncate(
+        "\n".join(
+            f"{', '.join(w.task_names) or '(task unknown)'} | {w.worker_id} | {w.host}:{w.port}"
+            for w in workers
+        )
+    )
+
+
+@_tool(_SESSION)
+def connect_ray(target: str, timeout: float = 5) -> str:
+    """Attach by exact task name or full worker ID from list_ray_workers.
+
+    Resolves the worker again before attaching. Use dap_command to inspect it
+    and end_debug to detach. For a forwarded port use connect_dap instead.
+    """
+    if dap or (pdb_running and _session_alive()):
+        return "A debugger is already active. Use end_debug first."
+    try:
+        workers = paused_workers(os.getenv("MCP_PDB_RAY_DASHBOARD", DEFAULT_ADDRESS))
+        worker = resolve_worker(workers, target)
+    except ValueError as exc:
+        return _truncate(f"Ray discovery failed: {exc}")
+    return connect_dap(worker.port, worker.host, timeout)
 
 
 @_tool(_SESSION)
@@ -951,13 +1070,17 @@ def dap_command(
     wait return the next stop or running status after timeout seconds (0-300).
     For slow evaluations set timeout above the 10 second response limit.
     """
+    if not 0 <= timeout <= 300:
+        return "Use a timeout from 0 to 300 seconds."
+    return _dap_result(action, lambda session: session.command(action, expression, frame_id, timeout))
+
+
+def _dap_result(action: str, call: Callable[[DapSession], str]) -> str:
     global dap
     if not dap:
         return "Use connect_dap first."
-    if not 0 <= timeout <= 300:
-        return "Use a timeout from 0 to 300 seconds."
     try:
-        return _truncate(dap.command(action, expression, frame_id, timeout))
+        return _truncate(call(dap))
     except ResponseTimeout as exc:
         return f"{exc}. Still attached. The request may still complete."
     except RequestError as exc:
@@ -1134,6 +1257,8 @@ def get_output(timeout: float = 10.0) -> str:
         output += "\n" + _format_output(_drain_queue())
         pdb_running = False
         return _truncate(output) + _session_ended_notice()
+    if saw_prompt:
+        _finish_run_until(output)
     if saw_prompt and startup_pending:
         output += "\n" + _finish_startup()
     if at_prompt:
@@ -1169,6 +1294,67 @@ def interrupt() -> str:
         return "Sent interrupt.\n" + get_output(timeout=5.0)
     finally:
         _session_lock.release()
+
+
+@_tool(_ENDS_SESSION)
+def run_until(
+    file_path: str, line_number: int, condition: str, replay: bool = False, timeout: float = 30
+) -> str:
+    """Continue to a temporary conditional breakpoint or an earlier debugger stop.
+
+    Use a single Python condition evaluated before the line, e.g. "i == 99".
+    replay=True ends and reruns the current local script or pytest case (including
+    side effects). Pytest replay traces the test body and its calls only.
+    Inspect fixture failures directly. Use absolute worker paths for debugpy. After timeout use
+    get_output for PDB or dap_command("wait") for debugpy.
+    """
+    global run_until_bp
+    condition = condition.strip()
+    if not file_path or line_number < 1 or not 0 <= timeout <= 300:
+        return "Provide a file, positive line number and timeout from 0 to 300 seconds."
+    if any(c in field for field in (file_path, condition) for c in ("\r", "\n", ";;", "\0")):
+        return "Use a single line without PDB command separators."
+    try:
+        compile(condition, "<condition>", "eval")
+    except (SyntaxError, ValueError) as exc:
+        return f"Invalid condition: {exc}"
+    if replay and (dap or remote_mode):
+        return "Replay is only available in a local session."
+    if dap:
+        return _dap_result(
+            "run_until",
+            lambda session: session.run_until(file_path, line_number, condition, timeout),
+        )
+    if not pdb_running:
+        return NO_SESSION_MSG
+    if not at_prompt:
+        return "Wait for a PDB prompt with get_output before using run_until."
+    if not remote_mode:
+        path = os.path.abspath(os.path.join(current_project_root or os.getcwd(), file_path))
+        if not os.path.isfile(path):
+            return f"File not found: {path}"
+        file_path = _relpath_for_pdb(path)
+    if replay and current_file:
+        keep_caveman = caveman_mode
+        end_debug()
+        result = _start_debug(
+            current_file,
+            current_use_pytest,
+            current_args,
+            keep_caveman,
+            restarting=True,
+            trace=True,
+        )
+        if not at_prompt:
+            return f"Temporary breakpoint not installed. {result}"
+        if current_use_pytest and "PDB post_mortem" in result:
+            return f"Replay failed before test entry. Inspect the paused failure.\n{result}"
+    response = send_to_pdb(f"tbreak {file_path}:{line_number}, {condition}")
+    match = _BP_SET_RE.search(response)
+    if not at_prompt or not match:
+        return f"Did not continue. PDB response:\n{response}"
+    run_until_bp = match[1]
+    return send_pdb_command("c", timeout)
 
 
 @_tool(_SESSION)
@@ -1402,6 +1588,8 @@ def end_debug() -> str:
         return "Detached from debugpy."
     global pdb_process, pdb_running, output_thread, at_prompt, pending_breakpoint_command, startup_pending
 
+    global run_until_bp
+    run_until_bp = None
     if not pdb_running and pdb_process is None and remote_socket is None:
         return "No active debugging session to end."
 
