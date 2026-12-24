@@ -26,6 +26,7 @@ class DapSession:
         self.sock = sock
         self.buffer = bytearray()
         self.seq = 0
+        self.temporary_source: str | None = None
         self.stop: dict[str, Any] | None = None
 
     def _send(self, command: str, **arguments: Any) -> int:
@@ -130,6 +131,30 @@ class DapSession:
         finally:
             self.sock.close()
 
+    def _clear_temporary(self) -> None:
+        if self.temporary_source:
+            self._request("setBreakpoints", source={"path": self.temporary_source}, breakpoints=[])
+            self.temporary_source = None
+
+    def run_until(self, path: str, line: int, condition: str, timeout: float) -> str:
+        if not self.stop:
+            return 'Use dap_command("wait") until the worker stops.'
+        self._clear_temporary()
+        self.temporary_source = path
+        try:
+            reply = self._request(
+                "setBreakpoints",
+                source={"path": path},
+                breakpoints=[{"line": line, "condition": condition}],
+            )
+            points = reply["breakpoints"]
+            if not points or not points[0]["verified"] or points[0].get("line", line) != line:
+                return "Breakpoint not verified at that line. Check the worker path and line."
+            return self.command("continue", timeout=timeout)
+        finally:
+            if self.stop:
+                self._clear_temporary()
+
     def command(
         self, action: Action, expression: str = "", frame_id: int | None = None, timeout: float = 5
     ) -> str:
@@ -142,6 +167,7 @@ class DapSession:
                     return (
                         'Running. Use dap_command("wait") for the next stop or end_debug to detach.'
                     )
+            self._clear_temporary()
             action = "stack"
         if not self.stop:
             return 'No stop yet. Use dap_command("wait").'

@@ -547,3 +547,91 @@ def test_bad_dap_attach_releases_session(session, monkeypatch, data):
         assert "Could not attach" in session.connect_dap(5678)
         assert session.dap is None
         assert client.fileno() == -1
+
+
+def test_failure_summary_and_conditional_replay(stdio_client, tmp_path):
+    (tmp_path / "requirements.txt").touch()
+    path = tmp_path / "test_values.py"
+    path.write_text(
+        "def calculate():\n"
+        "    api_token = 'hide' + str(123)\n"
+        "    rows = list(range(1000))\n"
+        "    for i in rows:\n"
+        "        value = i + 1\n"
+        "    raise ValueError('bad total')\n"
+        "def test_x():\n"
+        "    calculate()\n"
+    )
+    c = stdio_client
+    c.call(1, "debug_failure", file_path=f"{path}::test_x")
+    out = c.text(1)
+    assert "ValueError" in out
+    assert "bad total" in out
+    assert "in test_x" in out
+    assert "in calculate" in out
+    assert "->" in out
+    assert "value = 1000" in out
+    assert "rows = <list len=1000>" in out
+    assert "hide123" not in out
+    assert "api_token = <redacted>" in out
+    c.call(2, "run_until", file_path=path.name, line_number=5, condition="i == 873", replay=True)
+    assert "test_values.py(5)" in c.text(2)
+    c.call(3, "send_pdb_command", command="p (i, value)")
+    assert "(873, 873)" in c.text(3)
+    c.call(4, "list_breakpoints")
+    assert "test_values.py:5" not in c.text(4)
+    c.call(5, "end_debug")
+    c.wait(5)
+
+
+def test_failure_summary_does_not_inspect_unrelated_session(session, project):
+    test = project / "test_good.py"
+    test.write_text("def test_good():\n    assert True\n")
+    assert "No failure" in session.debug_failure(str(test))
+    session.start_debug(str(project / "app.py"))
+    assert "already active" in session.debug_failure(str(test))
+    assert "Invalid condition" in session.run_until("app.py", 7, "bad +", replay=True)
+    assert "single line" in session.run_until("app.py", 7, "True;;continue")
+    assert "app.py(1)" in session.send_pdb_command("w")
+
+
+def test_conditional_stop_does_not_replace_saved_breakpoint(session, project):
+    session.start_debug(str(project / "app.py"))
+    session.set_breakpoint("app.py", 6, "i == 4")
+    out = session.run_until("app.py", 6, "i == 2")
+    assert "app.py(6)" in out
+    assert "i == 4" in session.list_breakpoints()
+    assert "i == 2" not in session.list_breakpoints()
+    assert "app.py(6)" in session.send_pdb_command("c")
+    assert "4" in session.send_pdb_command("p i")
+
+
+def test_dap_temporary_breakpoint_cleared_after_wait(session, monkeypatch):
+    client, peer = socket.socketpair()
+    with client, peer:
+        debugger = session.DapSession(client)
+        monkeypatch.setattr(session, "dap", debugger)
+        debugger.stop = {"threadId": 1, "reason": "breakpoint"}
+        with patch.object(debugger, "_request") as request:
+            request.side_effect = [
+                {"breakpoints": [{"verified": False}]},
+                {},
+                {"breakpoints": [{"verified": True, "line": 7}]},
+                {},
+                {},
+                {"stackFrames": [{"id": 2, "name": "loop", "line": 7}]},
+            ]
+            assert "not verified" in session.run_until("/job.py", 7, "i > 3")
+            assert request.call_args.kwargs["breakpoints"] == []
+            assert "Running" in session.run_until("/job.py", 7, "i > 3", timeout=0)
+            assert request.call_args_list[2].kwargs["breakpoints"] == [
+                {"condition": "i > 3", "line": 7}
+            ]
+            peer.sendall(
+                _dap_packet(
+                    type="event", event="stopped", body={"threadId": 1, "reason": "breakpoint"}
+                )
+            )
+            assert "loop" in session.dap_command("wait")
+            assert request.call_args_list[4].kwargs["breakpoints"] == []
+            assert debugger.temporary_source is None
