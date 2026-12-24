@@ -11,6 +11,7 @@ import sys
 import textwrap
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -664,3 +665,24 @@ def test_fixture_failure_stays_paused_on_replay(session, project):
     assert "Locals:\nlocals = 42" in summary
     assert "before test entry" in session.run_until(test.name, 5, "True", replay=True)
     assert session.send_pdb_command("p locals").strip().endswith("42")
+
+
+@pytest.mark.parametrize(
+    ("job", "question", "answer"),
+    [
+        ("ledger", "sorted(set(k[0] for k in stock))", "['east']"),
+        ("correlate", "next(b - a for a, b in zip(actual, expected) if a != b)", "3"),
+        ("reading", "next(i for i, (n, _) in enumerate(output) if i != n)", "2048"),
+    ],
+)
+def test_pipeline_examples_keep_failed_batch(session, project, job, question, answer):
+    for path in (Path(__file__).parents[1] / "examples").glob("*.py"):
+        shutil.copy(path, project)
+    (project / "conftest.py").write_text("import batch\nbatch.RECORDS = 50000\n")
+    summary = session.debug_failure(f"{project / 'pipelines.py'}::test_{job}")
+    assert "totals = <list len=4096>" in summary
+    assert "ValueError" in summary
+    identity = session.send_pdb_command("p id(totals)")
+    assert identity.splitlines()[-1].isdigit()
+    assert session.send_pdb_command(f"p {question}").strip().endswith(answer)
+    assert session.send_pdb_command("p id(totals)") == identity

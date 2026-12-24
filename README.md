@@ -89,6 +89,61 @@ breakpoints, pytest pauses at the start of each selected test body, after
 fixture setup. Clear the breakpoints to go back to stopping only on failure.
 Use `args="--trace"` to step from test entry on the first run.
 
+## Inspect a slow job without running it again
+
+The three [example jobs](examples/pipelines.py) each aggregate 30 million
+synthetic records, then fail on purpose. The load took about 13 seconds on
+the test machine. No files or external services are needed for the data.
+The examples are excluded from the default test run.
+
+Start the MCP server from the checkout root. In each example, keep the
+session open between questions. `replay=True` would rebuild the batch.
+
+### Missing reservations
+
+```python
+debug_failure("examples/pipelines.py::test_ledger")
+send_pdb_command("p (actual, expected)")  # How many units were reserved?
+send_pdb_command("p sorted(stock)")       # Which warehouse is missing?
+send_pdb_command("p sum(n for w, item, _, n in events if w == 'west' and item == 7)")
+end_debug()
+```
+
+The stock table contains only east. The original events still show
+46,864,248 units for item 7 in west. Compare how [the ledger](examples/ledger.py)
+identifies requests with how it identifies stock.
+
+### Overlapping events
+
+```python
+debug_failure("examples/pipelines.py::test_correlate")
+send_pdb_command("p next(i for i, (a, b) in enumerate(zip(actual, expected)) if a != b)")
+send_pdb_command("p (actual[13:15], expected[13:15])")
+send_pdb_command("p sorted(row for row in rows if row[1] == 13)")
+end_debug()
+```
+
+The two durations are 27 and 33 ticks. Both should be 30. Check which
+open event [the matcher](examples/correlate.py) removes first.
+
+### Missing sensor readings
+
+```python
+debug_failure("examples/pipelines.py::test_reading")
+send_pdb_command("p (actual, expected)")
+send_pdb_command("p next(i for i, (position, _) in enumerate(output) if i != position)")
+send_pdb_command("p (samples[2040], samples[2048])")
+end_debug()
+```
+
+The first missing sample is at index 2048. Device 0 went from sequence
+255 to 0. Check how [the collector](examples/reading.py) calculates that distance.
+
+For a terminal comparison, run `uv run pytest -q --pdb examples/pipelines.py::test_ledger`.
+At the prompt, enter the same `p ...` commands and quit with `q`. Both ways
+keep the failed process alive. After fixing a bug, run its test again without
+`--pdb` to verify the repair.
+
 ## Available Tools
 
 | Tool | Description |
